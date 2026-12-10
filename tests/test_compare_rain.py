@@ -1,0 +1,73 @@
+"""compare/all_cases with rain: exact moments given hits against listing every payout and rain
+pattern, and the reference sum over shocks against the Portfolio."""
+
+import itertools
+import json
+import os
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from analysis.compare import all_cases as ac
+from analysis.model import model_a, overlap
+from quantum.portfolio import exact_targets, rain_of
+
+DATA = Path(os.environ.get("ADB_HARNESS", Path(__file__).parents[2] / "adb-challenge-quantum-joint-loss-scenario-public-main")) / "data"
+pytestmark = pytest.mark.skipif(not (DATA / "seismic.npz").exists(), reason="harness data not found (set ADB_HARNESS)")
+Q = model_a.Q
+
+
+@pytest.fixture(scope="module")
+def setup():
+    terms = json.loads((DATA / "adb_terms.json").read_text())
+    r = model_a.contract_rates(terms, ["average"])[0]
+    A, mu, _, _, G = overlap.family(4, 2, 0.5, r, model_a.TERM_YEARS)
+    return terms, A, mu, G, rain_of(model_a.average_portfolio(terms, 4))
+
+
+def targets_for(n: int, lim: float) -> dict:
+    t = 0.5 * n * Q
+    return {"loss": ac.target("loss", None, n, lim), "pay 2": ac.target("pay", 2, n), "pay all": ac.target("pay", n, n),
+            "tail": ac.target("tail", t, n, lim), "stop": ac.target("stop", t, n, lim), "full 1": ac.target("full", 1, n),
+            "full all": ac.target("full", n, n)}
+
+
+@pytest.mark.parametrize("with_rain", [False, True])
+def test_moments_match_listing(setup, with_rain):
+    terms, A, mu, G, rain = setup
+    rain = rain if with_rain else None
+    n, lim = A.shape[1], 0.0 if rain is None else rain[2]
+    targets = targets_for(n, lim)
+    hits = np.array([[0, 0, 0, 0], [1, 0, 2, 0], [4, 3, 1, 2], [2, 2, 2, 2]])
+    m1, m2 = ac.moments(hits, G, targets, rain)
+    f = ac.path_values(targets, lim)
+    xs = np.array(list(itertools.product(range(Q + 1), repeat=n)))
+    wets = [np.zeros(n, bool)] if rain is None else [np.array(w) for w in itertools.product((False, True), repeat=n)]
+    for h, a, b in zip(hits, m1, m2, strict=True):
+        px = np.prod(G[h][np.arange(n), xs], axis=1)
+        e1, e2 = 0.0, 0.0
+        for w in wets:
+            pw = 1.0 if rain is None else sum(pj * np.where(w, pr, 1 - pr).prod() for pj, pr in model_a.rain_states(rain, n))
+            v = f(xs, None if rain is None else np.broadcast_to(w, xs.shape))
+            e1, e2 = e1 + pw * px @ v, e2 + pw * px @ v**2
+        np.testing.assert_allclose(a, e1, rtol=1e-9, atol=1e-12)
+        np.testing.assert_allclose(b, e2, rtol=1e-9, atol=1e-12)
+
+
+def test_reference_matches_portfolio(setup):
+    terms, A, mu, G, rain = setup
+    n = A.shape[1]
+    targets = targets_for(n, rain[2])
+    ref = ac.reference(A, mu, G, targets, np.random.default_rng(0), samples=1000, rain=rain)
+    assert all(x["listed"] for x in ref)  # 4 countries: every landing is listed, so this is exact
+    got = sum(x["weight"] * x["mean"] for x in ref)
+    pf = replace(model_a.average_portfolio(terms, n), groups=tuple((tuple(np.flatnonzero(a)), mu / model_a.TERM_YEARS) for a in A))
+    want, top = exact_targets(pf), pf.total_principal
+    dropped = 1e-12  # Poisson tail past max_shocks
+    assert got[0] == pytest.approx(want["expected_loss"], rel=1e-9, abs=dropped * top)
+    assert got[2] == pytest.approx(want["all_pay"], rel=1e-9, abs=dropped)
+    assert got[3] == pytest.approx(want["exceedance"], rel=1e-9, abs=dropped)
+    assert got[4] == pytest.approx(want["stop_loss"], rel=1e-9, abs=dropped * top)
+    assert got[6] == pytest.approx(want["all_exhausted"], rel=1e-9, abs=dropped)

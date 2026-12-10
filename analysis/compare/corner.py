@@ -1,7 +1,8 @@
 """Quantum against Monte Carlo where the exact solver breaks and losses are rare.
 
 Portfolio: n countries in irregular groups of w at ADB payment frequency (see limits.py).
-Target: P(portfolio loss > T) at 5% relative error, for rarer and rarer T.
+Target: P(portfolio loss > T) at 5% relative error, for rarer and rarer T; earthquakes and
+the brief's rain unless with_rain=False.
   plain MC  simulate every shock and payout
   smart MC  stratify by the number of shared shocks, draw only where they land, finish
             exactly (given the landing spots the countries are independent)
@@ -17,9 +18,11 @@ from pathlib import Path
 import numpy as np
 from scipy.stats import poisson
 
+from analysis.compare.all_cases import UNIT, loss_values, moments, target
 from analysis.model import limits
-from analysis.model.model_a import TERM_YEARS, Q, contract_rates
-from analysis.model.overlap import family, loss_pmf, max_shocks
+from analysis.model.model_a import TERM_YEARS, Q, Rain, average_portfolio, contract_rates, sample_rain
+from analysis.model.overlap import family, max_shocks
+from quantum.portfolio import rain_of
 from quantum.resources import t_count
 from quantum.stratified.iqae import Iqae, ideal
 
@@ -27,29 +30,24 @@ REL = 0.05  # relative error wanted
 T_RATES = (1e6, 1e8)  # logical T gates per second
 
 
-def tail_given_hits(hits: np.ndarray, G: np.ndarray, t: float) -> np.ndarray:
-    """P(total quarters > t | hits of every country), exact, one value per row of hits."""
-    total = loss_pmf(hits, G)
-    return total[:, np.arange(total.shape[1]) > t + 1e-9].sum(axis=1)
-
-
 def smart_mc(
     A: np.ndarray, mu: float, G: np.ndarray, t: float, rng: np.random.Generator, rel: float = REL,
-    pilot: int = 300, batch: int = 2000, max_samples: int = 2_000_000,
+    pilot: int = 300, batch: int = 2000, max_samples: int = 2_000_000, rain: Rain | None = None,
 ) -> tuple[float, float, int]:
-    """P(L > T) = sum_S P(S shared shocks) * E[exact tail | where S shocks land].
+    """P(L > T) = sum_S P(S shared shocks) * E[exact tail | where S shocks land]; t in quarters.
     Returns estimate, standard error and samples used."""
     K, n = A.shape
     top = max_shocks(K, mu)
     w = poisson.pmf(np.arange(top + 1), K * mu)  # total shocks over all groups is Poisson(K mu)
     N, m1, m2 = np.zeros(top + 1), np.zeros(top + 1), np.zeros(top + 1)  # count, sum, sum of squares
+    tail = {"tail": target("tail", t, n)}
 
     def draw(S: int, count: int) -> None:
         """count samples of where S shocks land (each picks a group uniformly)."""
         hits = np.zeros((count, n), dtype=np.int64)
         for _ in range(S):
             hits += A[rng.integers(0, K, count)]
-        g = tail_given_hits(np.minimum(hits, Q), G, t)
+        g = moments(np.minimum(hits, Q), G, tail, rain)[0][:, 0]
         N[S] += count
         m1[S] += g.sum()
         m2[S] += (g**2).sum()
@@ -72,14 +70,16 @@ def smart_mc(
 
 def plain_mc_speed(
     A: np.ndarray, mu: float, q: np.ndarray, own: np.ndarray, years: float, rng: np.random.Generator,
-    paths: int = 200_000,
+    paths: int = 200_000, rain: Rain | None = None,
 ) -> float:
     """Seconds per plain-MC path, counting only the total loss."""
     n, jq = A.shape[1], np.arange(Q + 1)
     t0 = time.perf_counter()
     m = rng.poisson(mu, size=(paths, len(A))) @ A
     x = rng.multinomial(m, q) @ jq + rng.poisson(own * years, size=(paths, n, Q + 1)) @ jq
-    np.minimum(x, Q).sum(axis=1)
+    loss = np.minimum(x, Q).sum(axis=1)
+    if rain is not None:
+        loss = loss + rain[2] / UNIT * sample_rain(rain, paths, n, rng).sum(axis=1)
     return (time.perf_counter() - t0) / paths
 
 
@@ -105,7 +105,7 @@ def iqae_cost(p: float, rng: np.random.Generator, runs: int = 60) -> tuple[float
 
 def run(
     data_dir: Path, out: Path, n: int = 40, w: int = 5, f: float = 1.0, share: float = 0.5,
-    fractions: list[float] = (0.2, 0.3, 0.4, 0.5, 0.6), seed: int = 0,
+    fractions: list[float] = (0.2, 0.3, 0.4, 0.5, 0.6), seed: int = 0, with_rain: bool = True,
 ) -> list[dict]:
     """Check smart MC against exact on 14 countries, then time plain MC, smart MC and IQAE
     on n countries for each threshold fraction; write corner.json."""
@@ -113,6 +113,7 @@ def run(
     years = TERM_YEARS
     terms = json.loads((data_dir / "adb_terms.json").read_text())
     r = contract_rates(terms, ["average"])[0] * f
+    rain = rain_of(average_portfolio(terms, n)) if with_rain else None  # the same for every n
 
     # smart MC against the exact solver on a smaller portfolio, 10 repeats
     nc = 14
@@ -127,14 +128,14 @@ def run(
     print(f"check: smart MC against exact, n = {nc}, 10 repeats each")
     for frac in (0.3, 0.5, 0.6):
         t = frac * nc * Q
-        p = dist[np.arange(len(dist)) > t + 1e-9].sum()
-        e = np.array([smart_mc(A, mu, G, t, np.random.default_rng(100 + i))[0] for i in range(10)])
+        p = dist @ loss_values(target("tail", t, nc), len(dist), nc, rain)[0]
+        e = np.array([smart_mc(A, mu, G, t, np.random.default_rng(100 + i), rain=rain)[0] for i in range(10)])
         print(f"  T = {frac:.0%}: exact {p:.3e}, smart MC mean {e.mean():.3e}, relative RMSE {np.sqrt(np.mean((e / p - 1) ** 2)):.1%}")
 
     _, mu, q, own, G = family(n, w, share, r, years)
     A = limits.groups("mixed", n, w, seed)
     K = len(A)
-    per_path = plain_mc_speed(A, mu, q, own, years, np.random.default_rng(seed))
+    per_path = plain_mc_speed(A, mu, q, own, years, np.random.default_rng(seed), rain=rain)
     print(f"\nn = {n}, groups of {w}, f = {f:g}, s = {share}; {REL:.0%} relative error; seconds")
     print(f"{'T':>5} {'P(L>T)':>9} {'plain MC':>9} {'smart MC':>9} {'samples':>8} {'IQAE calls':>10} {'kmax':>7} {'T per A':>8} "
           + " ".join(f"{'IQAE@' + f'{x / 1e6:g}MHz':>12}" for x in T_RATES), flush=True)
@@ -142,7 +143,7 @@ def run(
     for i, frac in enumerate(fractions):
         rng = np.random.default_rng(seed + 10 + i)
         t0 = time.perf_counter()
-        p, se, N = smart_mc(A, mu, G, frac * n * Q, rng)
+        p, se, N = smart_mc(A, mu, G, frac * n * Q, rng, rain=rain)
         t_smart = time.perf_counter() - t0
         calls, kmax, rmse = iqae_cost(p, rng)
         tc, rot, tof, qubits = t_count(n, w, K, kmax)

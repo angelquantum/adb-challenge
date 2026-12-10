@@ -3,6 +3,7 @@ Asian countries (model_a_pairs.npz from model/model_a) and 40 countries in group
 
 Five targets each: expected loss, joint payment, loss > T, stop-loss, joint exhaustion.
 At 40 countries "joint" becomes "at least k of 40": all 40 exhausted has P ~ 4e-31.
+Earthquakes and rain (the brief's rain model), unless run with with_rain=False.
 Methods: the brief's four samplers (organisers' own on five countries; carried over for 40:
 Sobol over all shocks and payouts, stratified by the number of shared shocks, importance
 year by year), IQAE with one circuit, IQAE split by shocks, and Rao-Blackwell MC (RB-MC).
@@ -23,8 +24,19 @@ from scipy.stats import poisson, qmc
 
 from analysis.compare.queries_adb import budget_for, estimates_by_budget
 from analysis.model import limits, model_a
-from analysis.model.model_a import SUBLIMIT_USD, TERM_YEARS, Q, contract_rates
+from analysis.model.model_a import (
+    SUBLIMIT_USD,
+    TERM_YEARS,
+    Q,
+    Rain,
+    average_portfolio,
+    contract_rates,
+    count_pmf,
+    rain_states,
+    sample_rain,
+)
 from analysis.model.overlap import family, landings, loss_pmf, max_shocks
+from quantum.portfolio import rain_of
 from quantum.stratified.iqae import ideal, queries_for
 
 RELS = [0.05, 0.01, 0.001]
@@ -39,50 +51,57 @@ GRID = dict(  # the whole range of rarity, for the robustness test
 
 
 # ---------------------------------------------------------------- targets
-def target(kind: str, x: float | None, n: int) -> tuple[str, float | None, float]:
+def target(kind: str, x: float | None, n: int, rain_limit: float = 0.0) -> tuple[str, float | None, float]:
     """kind: loss, tail, stop (x = threshold in quarters), pay, full (x = number of countries).
     Returns (kind, x, largest value); largest value turns the target into an amplitude."""
-    return kind, x, {"loss": UNIT * n * Q, "stop": UNIT * (n * Q - x) if x is not None else None}.get(kind, 1.0)
+    top = n * (UNIT * Q + rain_limit)  # largest loss
+    return kind, x, {"loss": top, "stop": top - UNIT * x if x is not None else None}.get(kind, 1.0)
 
 
-def of_loss(tg: tuple, s: np.ndarray) -> np.ndarray:
-    """Value of a loss target (loss, tail, stop) for every total loss s in quarters."""
+def of_loss(tg: tuple, L: np.ndarray) -> np.ndarray:
+    """Value of a loss target (loss, tail, stop) for every total loss L in USD."""
     kind, x, _ = tg
-    return {"loss": UNIT * s, "tail": (s > (x or 0) + 1e-9).astype(float), "stop": UNIT * np.maximum(s - (x or 0), 0)}[kind]
+    t = UNIT * (x or 0)
+    return {"loss": L, "tail": (L > t + 1e-3).astype(float), "stop": np.maximum(L - t, 0)}[kind]  # 1e-3 USD: T can be reached
 
 
-def count_dist(p: np.ndarray) -> np.ndarray:
-    """pmf of how many countries succeed, per sample; p[sample, country] = P(success)."""
-    d = np.ones((len(p), 1))
-    for c in range(p.shape[1]):
-        e = np.zeros((len(p), d.shape[1] + 1))
-        e[:, :-1] += d * (1 - p[:, c, None])
-        e[:, 1:] += d * p[:, c, None]
-        d = e
-    return d
+def loss_values(tg: tuple, size: int, n: int, rain: Rain | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Mean and mean square of a loss target given a = 0..size-1 earthquake quarters,
+    rain summed out: loss = quarter * a + rain limit * (rain triggers)."""
+    L = UNIT * np.arange(size)[:, None] + (0.0 if rain is None else rain[2]) * np.arange(n + 1)
+    g, v1, v2 = of_loss(tg, L), 0.0, 0.0
+    for pj, pr in rain_states(rain, n):
+        R = count_pmf(pr)
+        v1, v2 = v1 + pj * g @ R, v2 + pj * g**2 @ R
+    return v1, v2
 
 
-def moments(hits: np.ndarray, G: np.ndarray, targets: dict) -> tuple[np.ndarray, np.ndarray]:
+def moments(hits: np.ndarray, G: np.ndarray, targets: dict, rain: Rain | None = None) -> tuple[np.ndarray, np.ndarray]:
     """For every row of country hits: exact mean and mean square of every target given
-    those hits. Only the distributions some target needs are computed."""
-    kinds = {t[0] for t in targets.values()}
+    those hits. A country pays on earthquake or rain, and is exhausted by both."""
+    n, kinds, Gh = hits.shape[1], {t[0] for t in targets.values()}, G[hits]
     loss = loss_pmf(hits, G) if kinds & {"loss", "tail", "stop"} else None
-    pay = count_dist(1 - G[hits][:, :, 0]) if "pay" in kinds else None
-    full = count_dist(G[hits][:, :, Q]) if "full" in kinds else None
-    m1, m2 = np.empty((len(hits), len(targets))), np.empty((len(hits), len(targets)))
+    states = rain_states(rain, n)
+    counts = {}  # (kind, J) -> pmf of how many countries pay / are exhausted
+    for j, (_, pr) in enumerate(states):
+        if "pay" in kinds:
+            counts["pay", j] = count_pmf(1 - Gh[:, :, 0] * (1 - pr))
+        if "full" in kinds:
+            counts["full", j] = count_pmf(Gh[:, :, Q] * (pr if rain is not None else 1.0))
+    m1, m2 = np.zeros((len(hits), len(targets))), np.zeros((len(hits), len(targets)))
     for i, t in enumerate(targets.values()):
         if t[0] in ("pay", "full"):
-            m1[:, i] = m2[:, i] = (pay if t[0] == "pay" else full)[:, t[1]:].sum(axis=1)
+            m1[:, i] = m2[:, i] = sum(pj * counts[t[0], j][:, t[1]:].sum(axis=1) for j, (pj, _) in enumerate(states))
         else:
-            g = of_loss(t, np.arange(loss.shape[1]))
-            m1[:, i], m2[:, i] = loss @ g, loss @ g**2
+            v1, v2 = loss_values(t, loss.shape[1], n, rain)
+            m1[:, i], m2[:, i] = loss @ v1, loss @ v2
     return m1, m2
 
 
 # ---------------------------------------------------------------- reference
 def reference(
     A: np.ndarray, mu: float, G: np.ndarray, targets: dict, rng: np.random.Generator, samples: int = 40_000,
-    chunk: int = 4000,
+    chunk: int = 4000, rain: Rain | None = None,
 ) -> list[dict]:
     """For every number of shared shocks: weight, mean and mean square of every target,
     and the spread of one Rao-Blackwell sample."""
@@ -92,7 +111,7 @@ def reference(
         hits, w, listed = landings(A, mu, S, rng, samples)
         a, b, c = (np.zeros(len(targets)) for _ in range(3))
         for i in range(0, len(hits), chunk):
-            m1, m2 = moments(hits[i : i + chunk], G, targets)
+            m1, m2 = moments(hits[i : i + chunk], G, targets, rain)
             v = w[i : i + chunk]
             a, b, c = a + v @ m1, b + v @ m2, c + v @ m1**2
         sd = np.zeros(len(targets)) if listed else np.sqrt(np.maximum(c - a**2, 0))
@@ -102,11 +121,13 @@ def reference(
 
 # ---------------------------------------------------------------- brief's samplers
 def yearly_tilt(
-    A: np.ndarray, mu: float, q: np.ndarray, own: np.ndarray, targets: dict, rng: np.random.Generator, samples: int = 20_000
+    A: np.ndarray, mu: float, q: np.ndarray, own: np.ndarray, targets: dict, rng: np.random.Generator, samples: int = 20_000,
+    rain: Rain | None = None,
 ) -> np.ndarray:
     """Second moment of one importance sample, as in qjlb/bond.py: every year half true,
     half tilted to large losses. Found by fixing the shared shocks of each year (S1, S2, S3),
-    because large losses come from many shocks and would be missed by plain paths."""
+    because large losses come from many shocks and would be missed by plain paths. Rain is
+drawn once per path, untilted."""
     K, n = A.shape
     jq = np.arange(Q + 1)
 
@@ -123,7 +144,7 @@ def yearly_tilt(
     lam = K * mu / TERM_YEARS  # shared shocks per year
     pS = poisson.pmf(np.arange(30), lam)
     mean_loss = sum(pS[S] * year(S, 20_000).sum(axis=1).mean() for S in range(8))
-    f, top, total = path_values(targets), max_shocks(K, mu), np.zeros(len(targets))
+    f, top, total = path_values(targets, 0.0 if rain is None else rain[2]), max_shocks(K, mu), np.zeros(len(targets))
     for c in itertools.combinations_with_replacement(range(top + 1), TERM_YEARS):
         if sum(c) > top:
             continue
@@ -132,7 +153,8 @@ def yearly_tilt(
         for S in c:
             y = year(S, samples)
             x, r = x + y, r / (0.5 + 0.5 * y.sum(axis=1) / mean_loss)
-        total += orders * pS[list(c)].prod() * (f(np.minimum(x, Q)) ** 2 * r[:, None]).mean(axis=0)
+        wet = None if rain is None else sample_rain(rain, samples, n, rng)
+        total += orders * pS[list(c)].prod() * (f(np.minimum(x, Q), wet) ** 2 * r[:, None]).mean(axis=0)
     return total
 
 
@@ -147,7 +169,7 @@ def sobol_curve(
     draw, dims: int, values, truth: np.ndarray, reps: int = 20, powers: range = range(4, 15)
 ) -> tuple[np.ndarray, np.ndarray]:
     """Budgets and measured relative RMSE of 8-scramble Sobol averages.
-    draw(u) -> payouts, values(x) -> targets."""
+    draw(u) -> (payouts, rain triggers or None), values(x, r) -> targets."""
     budgets, rmse = [], []
     for pw in powers:
         est = []
@@ -155,20 +177,22 @@ def sobol_curve(
             means = []
             for child in np.random.SeedSequence((rep, pw)).spawn(8):
                 u = qmc.Sobol(dims, scramble=True, seed=int(child.generate_state(1)[0])).random_base2(pw)
-                means.append(values(draw(u)).mean(axis=0))
+                means.append(values(*draw(u)).mean(axis=0))
             est.append(np.mean(means, axis=0))
         budgets.append(8 * 2**pw)
         rmse.append(np.sqrt(np.mean((np.array(est) / truth - 1) ** 2, axis=0)))
     return np.array(budgets), np.array(rmse)
 
 
-def path_values(targets: dict) -> Callable[[np.ndarray], np.ndarray]:
-    """Function x[path, country] (payouts in quarters) -> targets[path, target]."""
-    def f(x: np.ndarray) -> np.ndarray:
-        """Targets of every path; "pay"/"full" count countries, the rest use the total."""
-        s = x.sum(axis=1)
-        col = {"pay": lambda k: (x > 0).sum(axis=1) >= k, "full": lambda k: (x == Q).sum(axis=1) >= k}
-        return np.column_stack([col[t[0]](t[1]).astype(float) if t[0] in col else of_loss(t, s) for t in targets.values()])
+def path_values(targets: dict, rain_limit: float = 0.0) -> Callable[..., np.ndarray]:
+    """Function (x[path, country] payouts in quarters, r = rain triggers or None) -> targets[path, target]."""
+    def f(x: np.ndarray, r: np.ndarray | None = None) -> np.ndarray:
+        """Targets of every path; a country pays on earthquake or rain, is exhausted by both."""
+        wet = np.zeros(x.shape, bool) if r is None else r
+        L = UNIT * x.sum(axis=1) + rain_limit * wet.sum(axis=1)
+        full = (x == Q) & (wet if r is not None else True)
+        col = {"pay": lambda k: ((x > 0) | wet).sum(axis=1) >= k, "full": lambda k: full.sum(axis=1) >= k}
+        return np.column_stack([col[t[0]](t[1]).astype(float) if t[0] in col else of_loss(t, L) for t in targets.values()])
     return f
 
 
@@ -237,13 +261,15 @@ def state_probs(f: np.ndarray, states: np.ndarray) -> np.ndarray:
 
 
 def organisers_samplers(
-    m: np.ndarray, q: np.ndarray, stream: np.ndarray, years: int, states: np.ndarray, g: np.ndarray, truth: np.ndarray
+    m: np.ndarray, q: np.ndarray, stream: np.ndarray, years: int, states: np.ndarray, g: np.ndarray, g2: np.ndarray,
+    truth: np.ndarray, values: Callable, rain: Rain | None,
 ) -> tuple[dict, tuple[np.ndarray, np.ndarray]]:
     """The four samplers of qjlb/bond.py, unchanged in method, on five countries: one draw
     per year, from the list of all payout states of a year.
       stratified   by the first year with a payment, equal budget per year
       importance   every year half true, half tilted to large losses
-    Monte Carlo, stratified and importance come from the exact variance of one path.
+    Monte Carlo, stratified and importance come from the exact variance of one path;
+    g, g2 = mean and mean square of the targets per state over rain (drawn once per path).
     Returns their queries at relative error 1, and the Sobol curve."""
     n = states.shape[1]
     counts, w = model_a.count_cases(m, 1, tail=1e-15)  # one year
@@ -269,57 +295,71 @@ def organisers_samplers(
     strat = np.zeros(g.shape[1])
     for y in range(years):  # first payment in year y, later years free
         d = first if y == years - 1 else add(first, term[years - 2 - y])
-        strat += years * (p0**y * (1 - p0)) ** 2 * (d @ g**2 - (d @ g) ** 2)
+        strat += years * (p0**y * (1 - p0)) ** 2 * (d @ g2 - (d @ g) ** 2)
     loss = states.sum(axis=1)
     ratio = year / (0.5 + 0.5 * loss / (year @ loss))  # true^2 / proposal, one year
     tilted = ratio
     for _ in range(years - 1):
         tilted = add(tilted, ratio)
-    base = {"Monte Carlo": (term[-1] @ g**2 - truth**2) / truth**2, "stratified": strat / truth**2, "importance": (tilted @ g**2 - truth**2) / truth**2}
+    base = {"Monte Carlo": (term[-1] @ g2 - truth**2) / truth**2, "stratified": strat / truth**2, "importance": (tilted @ g2 - truth**2) / truth**2}
     cdf = np.cumsum(year)
     cdf[-1] = 1.0
-    draw = lambda u: np.minimum(states[np.searchsorted(cdf, u, side="right")].sum(axis=1), Q)
-    index = lambda x: np.ravel_multi_index(x.T, shape)
-    return base, sobol_curve(draw, years, lambda x: g[index(x)], truth, powers=range(4, 16))
+
+    def draw(u: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+        """Uniforms -> payouts (one per year, by inverse CDF) and rain (shared, then own)."""
+        x = np.minimum(states[np.searchsorted(cdf, u[:, :years], side="right")].sum(axis=1), Q)
+        return x, None if rain is None else (u[:, years, None] < rain[0][1]) | (u[:, years + 1 :] < rain[1])
+
+    return base, sobol_curve(draw, years + (0 if rain is None else n + 1), values, truth, powers=range(4, 16))
 
 
-def five_countries(path: Path, reps: int, T: float = 0.5) -> list[dict]:
+def five_countries(path: Path, reps: int, rain: Rain | None, T: float = 0.5) -> list[dict]:
     """Central Asia from model_a_pairs.npz. Every case can be listed, so no RB-MC."""
     f = np.load(path, allow_pickle=False)
     m, q, stream, years = f["shared_rate"], f["shared_q"], f["stream_rate"], float(f["years"])
-    n, t = len(stream), T * len(stream) * Q
-    targets = {"expected loss": target("loss", None, n), "all five pay": target("pay", n, n), "loss > T": target("tail", t, n),
-               "stop-loss": target("stop", t, n), "all five exhausted": target("full", n, n)}
+    n, t, lim = len(stream), T * len(stream) * Q, 0.0 if rain is None else rain[2]
+    targets = {"expected loss": target("loss", None, n, lim), "all five pay": target("pay", n, n), "loss > T": target("tail", t, n, lim),
+               "stop-loss": target("stop", t, n, lim), "all five exhausted": target("full", n, n)}
     counts, w = model_a.count_cases(m, years)
     states = np.array(list(np.ndindex((Q + 1,) * n)))
     prob = state_probs(model_a.conditional_pmf(counts, m, q, stream, years), states)
-    g = path_values(targets)(states)
+    values = path_values(targets, lim)
+    if rain is None:
+        g = values(states)
+        g2 = g**2
+    else:  # every rain pattern, weighted by its probability
+        g, g2 = 0.0, 0.0
+        for wet in itertools.product((False, True), repeat=n):
+            wet = np.array(wet)
+            pw = sum(pj * np.where(wet, pr, 1 - pr).prod() for pj, pr in rain_states(rain, n))
+            v = values(states, np.broadcast_to(wet, states.shape))
+            g, g2 = g + pw * v, g2 + pw * v**2
     S = counts.sum(axis=1)
     shocks = [s for s in np.unique(S) if w[S == s].sum() > 1e-16]
     W = np.array([w[S == s].sum() for s in shocks])
     P = np.array([w[S == s] @ prob[S == s] / w[S == s].sum() for s in shocks])
     truth = w @ prob @ g
-    base, (bx, by) = organisers_samplers(m, q, stream, int(years), states, g, truth)
-    known = model_a.exact(m, q, stream, years)[0]
+    base, (bx, by) = organisers_samplers(m, q, stream, int(years), states, g, g2, truth, values, rain)
+    known = model_a.exact(m, q, stream, years, rain)[0]
     gap = np.abs(truth / known[[0, 1, 5, 8, 2]] - 1).max()
     print(f"check: five countries: largest gap from model_a.exact {gap:.1e} -> {'pass' if gap < 1e-9 else 'FAIL'}")
     rows = [analyse(nm, tg, W, (P @ g)[:, i], np.zeros(len(W), bool), {k: float(v[i]) for k, v in base.items()},
                     [bx, by[:, i]], None, 0, reps, 100 * i) for i, (nm, tg) in enumerate(targets.items())]
-    show("Central Asia, 5 countries", rows)
+    show("Central Asia, 5 countries" + ("" if rain is None else ", earthquake + rain"), rows)
     return rows
 
 
 # ---------------------------------------------------------------- forty countries
-def forty_targets(n: int, levels: list[dict]) -> dict[str, tuple]:
+def forty_targets(n: int, levels: list[dict], rain_limit: float = 0.0) -> dict[str, tuple]:
     """Expected loss plus, per rarity level, the "at least k pay", tail, stop-loss and
     "at least k exhausted" targets."""
-    out = {"expected loss": target("loss", None, n)}
+    out = {"expected loss": target("loss", None, n, rain_limit)}
     for lv in levels:
         if "pay" in lv:
             out[f"{lv['pay']}+ of {n} pay"] = target("pay", lv["pay"], n)
         if "T" in lv:
-            out[f"loss > {lv['T']:.0%}"] = target("tail", lv["T"] * n * Q, n)
-            out[f"stop-loss {lv['T']:.0%}"] = target("stop", lv["T"] * n * Q, n)
+            out[f"loss > {lv['T']:.0%}"] = target("tail", lv["T"] * n * Q, n, rain_limit)
+            out[f"stop-loss {lv['T']:.0%}"] = target("stop", lv["T"] * n * Q, n, rain_limit)
         if "full" in lv:
             out[f"{lv['full']}+ of {n} exhausted"] = target("full", lv["full"], n)
     return out
@@ -327,85 +367,91 @@ def forty_targets(n: int, levels: list[dict]) -> dict[str, tuple]:
 
 def rb_seconds(
     A: np.ndarray, mu: float, G: np.ndarray, tg: tuple, ref: list[dict], i: int, value: float, rel: float,
-    rng: np.random.Generator,
+    rng: np.random.Generator, rain: Rain | None = None,
 ) -> float:
     """Measured time of a Rao-Blackwell run: list the few-shock cases, sample the rest."""
     t0 = time.perf_counter()
     todo = []
     for x in ref:
         if x["listed"]:
-            moments(landings(A, mu, x["S"], rng, 1)[0], G, {"t": tg})
+            moments(landings(A, mu, x["S"], rng, 1)[0], G, {"t": tg}, rain)
         elif x["weight"] * tg[2] > 1e-4 * rel * value:
             todo.append(x)
     ws = np.array([x["weight"] * x["sd"][i] for x in todo])
     N = (ws.sum() / (rel * value)) ** 2
     for x, v in zip(todo, ws):
-        moments(landings(A, mu, x["S"], rng, int(50 + N * v / ws.sum()))[0], G, {"t": tg})
+        moments(landings(A, mu, x["S"], rng, int(50 + N * v / ws.sum()))[0], G, {"t": tg}, rain)
     return time.perf_counter() - t0
 
 
 def forty_countries(
-    terms: dict, reps: int, n: int = 40, size: int = 5, shared: float = 0.5, seed: int = 0
+    terms: dict, reps: int, n: int = 40, size: int = 5, shared: float = 0.5, seed: int = 0, rain: bool = True
 ) -> list[dict]:
     """40 countries in groups of 5: check against plain paths, then every method per target."""
     r = contract_rates(terms, ["average"])[0]
     _, mu, q, own, G = family(n, size, shared, r, TERM_YEARS)
     A, rng = limits.groups("mixed", n, size, seed), np.random.default_rng(seed)
-    K = len(A)
-    targets = forty_targets(n, LEVELS)
-    ref = reference(A, mu, G, targets, rng)
+    K, rain = len(A), rain_of(average_portfolio(terms, n)) if rain else None
+    targets = forty_targets(n, LEVELS, 0.0 if rain is None else rain[2])
+    ref = reference(A, mu, G, targets, rng, rain=rain)
     W, mean, square, sd = (np.array([x[k] for x in ref]) for k in ("weight", "mean", "square", "sd"))
     listed = np.array([x["listed"] for x in ref])
     truth = W @ mean
     # check: plain Monte Carlo must agree within its own noise
     cdf, steps = np.cumsum(G, axis=1), poisson.cdf(np.arange(8), mu)
 
-    def draw(u: np.ndarray) -> np.ndarray:
-        """Uniforms -> capped payouts by inverse CDF (shock counts, then payouts)."""
+    def draw(u: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+        """Uniforms -> capped payouts by inverse CDF (shock counts, then payouts), and rain (shared, then own)."""
         hits = np.minimum(np.searchsorted(steps, u[:, :K], side="right") @ A, Q)
-        return np.minimum((u[:, K:, None] > cdf[hits]).sum(axis=2), Q)
+        x = np.minimum((u[:, K : K + n, None] > cdf[hits]).sum(axis=2), Q)
+        return x, None if rain is None else (u[:, K + n, None] < rain[0][1]) | (u[:, K + n + 1 :] < rain[1])
 
-    x = np.concatenate([path_values(targets)(draw(np.random.default_rng(9000 + i).random((20_000, K + n)))) for i in range(50)])
+    dims, values = K + n + (0 if rain is None else n + 1), path_values(targets, 0.0 if rain is None else rain[2])
+    x = np.concatenate([values(*draw(np.random.default_rng(9000 + i).random((20_000, dims)))) for i in range(50)])
     z = (x.mean(axis=0) - truth) / np.sqrt((W @ square - truth**2) / len(x))
     seen = truth / np.array([t[2] for t in targets.values()]) > 1e-4
     print(f"check: 40 countries against {len(x):,} plain paths: largest |z| = {np.abs(z[seen]).max():.1f} over {seen.sum()} targets "
           f"-> {'pass' if np.abs(z[seen]).max() < 3.5 else 'FAIL'}", flush=True)
-    base = brief_base(W, mean, square, yearly_tilt(A, mu, q, own, targets, rng))
-    bx, by = sobol_curve(draw, K + n, path_values(targets), truth)
+    base = brief_base(W, mean, square, yearly_tilt(A, mu, q, own, targets, rng, rain=rain))
+    bx, by = sobol_curve(draw, dims, values, truth)
     pilot = 50 * int((~listed).sum())
     rows = []
     for i, (nm, tg) in enumerate(targets.items()):
         row = analyse(nm, tg, W, mean[:, i], listed, {k: float(v[i]) for k, v in base.items()}, [bx, by[:, i]],
                       float(W @ sd[:, i] / truth[i]), pilot, reps, 100 * i)
-        row["rb_seconds"] = rb_seconds(A, mu, G, tg, ref, i, truth[i], 0.05, rng)
+        row["rb_seconds"] = rb_seconds(A, mu, G, tg, ref, i, truth[i], 0.05, rng, rain)
         rows.append(row)
-    show("40 countries in groups of 5", rows)
-    print(f"  chance that all {n} are exhausted: {W @ np.array([_all_full(A, mu, G, x['S'], rng) for x in ref]):.0e}")
+    show("40 countries in groups of 5" + ("" if rain is None else ", earthquake + rain"), rows)
+    print(f"  chance that all {n} are exhausted: {W @ np.array([_all_full(A, mu, G, x['S'], rng, rain) for x in ref]):.0e}")
     return rows
 
 
-def _all_full(A: np.ndarray, mu: float, G: np.ndarray, S: int, rng: np.random.Generator) -> float:
-    """P(all countries exhausted | S shared shocks)."""
+def _all_full(A: np.ndarray, mu: float, G: np.ndarray, S: int, rng: np.random.Generator, rain: Rain | None = None) -> float:
+    """P(all countries exhausted | S shared shocks); with rain, exhausted = earthquake and rain."""
     hits, w, _ = landings(A, mu, S, rng, 4000)
-    return w @ G[hits][:, :, Q].prod(axis=1)
+    full = G[hits][:, :, Q]
+    if rain is None:
+        return w @ full.prod(axis=1)
+    return sum(pj * (w @ (full * pr).prod(axis=1)) for pj, pr in rain_states(rain, A.shape[1]))
 
 
 # ---------------------------------------------------------------- robustness
 def robust(
-    terms: dict, seeds: int, reps: int = 30, n: int = 40, size: int = 5, shared: float = 0.5
+    terms: dict, seeds: int, reps: int = 30, n: int = 40, size: int = 5, shared: float = 0.5, rain: bool = True
 ) -> list[dict]:
     """The 40-country test again on other random groups, over the whole range of rarity."""
     r = contract_rates(terms, ["average"])[0]
     _, mu, q, own, G = family(n, size, shared, r, TERM_YEARS)
-    targets = forty_targets(n, [{k: v} for k, vs in GRID.items() for v in vs])
+    rain = rain_of(average_portfolio(terms, n)) if rain else None
+    targets = forty_targets(n, [{k: v} for k, vs in GRID.items() for v in vs], 0.0 if rain is None else rain[2])
     out = []
     for seed in range(seeds):
         A, rng = limits.groups("mixed", n, size, seed), np.random.default_rng(seed)
-        ref = reference(A, mu, G, targets, rng, samples=20_000)
+        ref = reference(A, mu, G, targets, rng, samples=20_000, rain=rain)
         W, mean, square, sd = (np.array([x[k] for x in ref]) for k in ("weight", "mean", "square", "sd"))
         listed = np.array([x["listed"] for x in ref])
         truth = W @ mean
-        base = brief_base(W, mean, square, yearly_tilt(A, mu, q, own, targets, rng, samples=8000))
+        base = brief_base(W, mean, square, yearly_tilt(A, mu, q, own, targets, rng, samples=8000, rain=rain))
         for i, (nm, tg) in enumerate(targets.items()):
             w, a, fixed, p = quantum_parts(W, mean[:, i] / tg[2], listed)
             out.append(dict(seed=seed, target=nm, kind=tg[0], x=tg[1], value=float(truth[i]), base={k: float(v[i]) for k, v in base.items()},
@@ -416,15 +462,17 @@ def robust(
 
 # ---------------------------------------------------------------- run
 def run(
-    data_dir: Path, out: Path, reps: int = 100, layouts: int = 5, parts: list[str] = ("five", "forty", "robust")
+    data_dir: Path, out: Path, reps: int = 100, layouts: int = 5, parts: list[str] = ("five", "forty", "robust"),
+    with_rain: bool = True,
 ) -> dict[str, list[dict]]:
     """Run the chosen parts (five needs model_a_pairs.npz in out); write all_cases_<part>.json.
     layouts = random group layouts for the robustness test."""
     out.mkdir(parents=True, exist_ok=True)
     terms = json.loads((data_dir / "adb_terms.json").read_text())
     to_list = lambda o: o.tolist() if isinstance(o, np.ndarray) else float(o)  # json can't write arrays
-    jobs = dict(five=lambda: five_countries(out / "model_a_pairs.npz", reps),
-                forty=lambda: forty_countries(terms, reps), robust=lambda: robust(terms, layouts))
+    rain5 = rain_of(average_portfolio(terms, 5)) if with_rain else None  # the brief's rain is the same for every country
+    jobs = dict(five=lambda: five_countries(out / "model_a_pairs.npz", reps, rain5),
+                forty=lambda: forty_countries(terms, reps, rain=with_rain), robust=lambda: robust(terms, layouts, rain=with_rain))
     results = {}
     for name in parts:
         result = results[name] = jobs[name]()

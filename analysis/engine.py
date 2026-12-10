@@ -136,8 +136,7 @@ def solve_groups(cfg: dict, data_dir: Path, accuracy: float, budget: float, seed
     solved = {}
     try:
         dist, _ = limits.merged_exact(A, mu, G, budget)
-        s = np.arange(len(dist))
-        solved = {k: float(dist @ ac.of_loss(t, s)) for k, t in targets.items() if t[0] in ("tail", "stop")}
+        solved = {k: float(dist @ ac.loss_values(t, len(dist), n)[0]) for k, t in targets.items() if t[0] in ("tail", "stop")}
         print(f"exact finished in {time.perf_counter() - t0:.2f} s for loss > T and stop-loss")
     except limits.TooHard:
         print(f"exact BREAKS (over {budget:g} s or {limits.MAX_STATES:,} stories in memory) -> sampling or quantum")
