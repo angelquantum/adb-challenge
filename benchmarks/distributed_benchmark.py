@@ -32,7 +32,7 @@ from time import perf_counter
 
 import numpy as np
 
-from quantum.distributed_iqae import (
+from quantum.distributed.distributed_iqae import (
     Estimate,
     _aggregate,
     _group_law,
@@ -69,7 +69,7 @@ def _setup(n: int):
 @cache
 def _local_counts(n: int, q: int, z: int, task: int) -> tuple[int, int, int, int]:
     """(t_A, rot_A, t_Q, rot_Q) of the local circuit for task `task` of stratum z on QPU q."""
-    from quantum.circuits import ft_counts, grover_operator
+    from quantum.monolithic.circuits import ft_counts, grover_operator
 
     law = _setup(n)[3][q][z]
     A = _local_oracle(law, list(_tasks(law))[task], _local_preparation(law))

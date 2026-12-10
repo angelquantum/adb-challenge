@@ -10,7 +10,8 @@ from time import perf_counter
 
 import numpy as np
 
-from .circuits import (
+from ..iqae import iqae
+from ..monolithic.circuits import (
     DEFAULT_DEVICE,
     DEVICES,
     Circuit,
@@ -19,8 +20,7 @@ from .circuits import (
     grover_operator,
     multiplexed_ry,
 )
-from .iqae import iqae
-from .portfolio import (
+from ..portfolio import (
     N_OUTCOME,
     TARGETS,
     X_EXHAUSTED,
@@ -30,6 +30,9 @@ from .portfolio import (
     outcome_losses,
     shock_model,
 )
+
+# Mean loss (task 0, 1% target) and all-exhausted (task 2, rare product) need tighter local tolerances.
+TASK_EPSILON_SCALE = {0: 0.25, 2: 0.25}
 
 
 @dataclass(frozen=True)
@@ -136,7 +139,7 @@ def _run_group(laws, epsilon, alpha, shots, max_rounds, seed, device):
         prep = _local_preparation(law)
         active = law.probabilities > 0
         row = []
-        for values in _tasks(law):
+        for t, values in enumerate(_tasks(law)):
             possible = values[active]
             if np.all(possible == possible[0]):
                 value = float(possible[0])
@@ -144,7 +147,8 @@ def _run_group(laws, epsilon, alpha, shots, max_rounds, seed, device):
                 continue
             circuit = _local_oracle(law, values, prep)
             sampler = CircuitSampler(circuit, grover_operator(circuit, aux=0), chunk=4, device=device)
-            fitted = iqae(sampler, epsilon, alpha=alpha, shots=shots, rng=rng, max_rounds=max_rounds)
+            fitted = iqae(sampler, epsilon * TASK_EPSILON_SCALE.get(t, 1.0), alpha=alpha, shots=shots,
+                          rng=rng, max_rounds=max_rounds)
             lo, hi = fitted.ci
             # Restore a conservative interval if IQAE returned a point.
             if hi <= lo:
@@ -175,9 +179,10 @@ def _loss_masses(support, estimates):
         lower = np.r_[np.zeros(len(support) - 1), 1.0]
         upper = np.ones(len(support))
     points = np.maximum.accumulate(np.clip(points, lower, upper))
-    masses = np.zeros((3, int(support[-1]) + 1))
-    masses[:, support] = np.diff([points, upper, lower], axis=1, prepend=0.0)
-    return masses
+    # masses = np.zeros((3, int(support[-1]) + 1))
+    # masses[:, support] = np.diff([points, upper, lower], axis=1, prepend=0.0)
+    # return masses
+    return np.diff([points, upper, lower], axis=1, prepend=0.0)
 
 
 def _aggregate(portfolio, unit, weights, laws_by_qpu, estimates_by_qpu):
@@ -194,11 +199,18 @@ def _aggregate(portfolio, unit, weights, laws_by_qpu, estimates_by_qpu):
         )
         attach = np.prod([row[1].endpoints() for row in estimates], axis=0)
         exhaust = np.prod([row[2].endpoints() for row in estimates], axis=0)
-        distribution = np.ones((3, 1))
+        # distribution = np.ones((3, 1))
+        # for law, row in zip(laws, estimates, strict=True):
+        #     masses = _loss_masses(law.support, row[3:])
+        #     distribution = np.array([np.convolve(a, b) for a, b in zip(distribution, masses, strict=True)])
+        # values = unit * np.arange(distribution.shape[1])
+        values, distribution = np.zeros(1), np.ones((3, 1))
         for law, row in zip(laws, estimates, strict=True):
             masses = _loss_masses(law.support, row[3:])
-            distribution = np.array([np.convolve(a, b) for a, b in zip(distribution, masses, strict=True)])
-        values = unit * np.arange(distribution.shape[1])
+            values, index = np.unique(np.add.outer(values, law.support).ravel(), return_inverse=True)
+            distribution = np.stack([np.bincount(index, weights=np.outer(d, m).ravel(), minlength=len(values))
+                                     for d, m in zip(distribution, masses, strict=True)])
+        values = unit * values
         exceedance = distribution[:, values > portfolio.threshold + 0.5].sum(axis=1)
         stop = distribution @ np.maximum(values - portfolio.threshold, 0.0)
         totals += weight * np.array([loss, attach, exceedance, stop, exhaust])

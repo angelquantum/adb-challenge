@@ -96,7 +96,7 @@ def test_logical_estimate_monotone():
 @pytest.mark.parametrize("kind", ["scalable", "lookup"])
 @pytest.mark.parametrize("target", TARGETS)
 def test_oracles_load_the_exact_amplitude(target, kind):
-    from quantum.circuits import objective_probability, oracle
+    from quantum.monolithic.circuits import objective_probability, oracle
 
     m = PortfolioModel(adb_portfolio(2))
     k = TARGETS.index(target)
@@ -105,7 +105,7 @@ def test_oracles_load_the_exact_amplitude(target, kind):
 
 
 def test_grover_statistics_on_the_circuit():
-    from quantum.circuits import CircuitSampler, oracle
+    from quantum.monolithic.circuits import CircuitSampler, oracle
 
     m = PortfolioModel(adb_portfolio(2))
     k = TARGETS.index("exceedance")
@@ -117,7 +117,7 @@ def test_grover_statistics_on_the_circuit():
 
 @pytest.mark.parametrize("device", ["lightning.qubit", "default.qubit"])
 def test_end_to_end_iqae_on_pennylane(device):
-    from quantum.circuits import CircuitSampler, oracle
+    from quantum.monolithic.circuits import CircuitSampler, oracle
 
     m = PortfolioModel(adb_portfolio(2))
     k = TARGETS.index("all_pay")

@@ -1,4 +1,4 @@
-"""python -m quantum [--n 2] [--scenario adb-base] [--target all] [--eps 0.01] [--backend oracle]
+"""python -m quantum.monolithic [--n 2] [--scenario adb-base] [--target all] [--eps 0.01] [--backend oracle]
 
 Runs IQAE on the n-country portfolio and prints, per target, the estimate against the exact
 value and the resources: oracle calls, shots, deepest Grover power, qubits and two-qubit gates
@@ -17,9 +17,9 @@ import numpy as np
 
 from classical import SCENARIOS
 
+from ..iqae import GroverModel, iqae
+from ..portfolio import LABELS, TARGETS, PortfolioModel, adb_portfolio
 from .circuits import DEVICES, CircuitSampler, gate_counts, grover_operator, oracle
-from .iqae import GroverModel, iqae
-from .portfolio import LABELS, TARGETS, PortfolioModel, adb_portfolio
 
 
 def fmt(target: str, v: float) -> str:

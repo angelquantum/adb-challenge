@@ -18,7 +18,7 @@ from dataclasses import dataclass
 import numpy as np
 import pennylane as qml
 
-from .portfolio import TARGETS, PortfolioModel
+from ..portfolio import TARGETS, PortfolioModel
 
 DEVICES = ("lightning.qubit", "default.qubit")
 DEFAULT_DEVICE = DEVICES[0]
@@ -98,7 +98,7 @@ def state_preparation(m: PortfolioModel) -> tuple[list, range, list[range]]:
 
 def loss_weights(m: PortfolioModel) -> tuple[float, list[tuple[int, int]], int]:
     """(unit u, per-country (quarter-step weight, rain weight) in units of u, max total S)."""
-    from .portfolio import loss_unit
+    from ..portfolio import loss_unit
     u = loss_unit(m.pf)
     w = [(round(c.eq_limit / 4 / u), round(c.rain_limit / u)) for c in m.pf.countries]
     return u, w, sum(4 * wq + wr for wq, wr in w)

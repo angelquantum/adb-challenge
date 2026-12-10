@@ -28,8 +28,8 @@ Both commands print the exact Table 5 values for all five scenarios, then estima
 ### Monolithic IQAE
 
 ```bash
-python -m quantum --n 2
-python -m quantum --n 2 --backend lightning.qubit --target all_pay --eps 0.05
+python -m quantum.monolithic --n 2
+python -m quantum.monolithic --n 2 --backend lightning.qubit --target all_pay --eps 0.05
 ```
 
 Here `--n` sets the number of countries. The default `oracle` backend draws shots from ideal circuit probabilities. For up to three countries, use `lightning.qubit` or `default.qubit` to simulate the PennyLane circuit. Add `--shots-mode` for finite-shot circuit execution. `--eps` sets the target relative confidence-interval half-width, so `0.05` requests ±5%. The first command prints results for all five targets. The second reports only the probability that both bonds pay, whose exact base-case value is about 4.41%. Each result includes the estimate, confidence interval, oracle calls, shots, and circuit size.
@@ -39,8 +39,8 @@ Here `--n` sets the number of countries. The default `oracle` backend draws shot
 ### Distributed IQAE
 
 ```bash
-python -m quantum.distributed_iqae --capacities 5 6
-python -m quantum.distributed_iqae --countries 3 --groups 0,1 2
+python -m quantum.distributed --capacities 5 6
+python -m quantum.distributed --countries 3 --groups 0,1 2
 ```
 
 Each country group runs its own local circuits, and a classical coordinator combines the results. Groups use zero-based country indices. Lightning is the default simulator. Pass `--device default.qubit` to switch. Both commands print JSON with all five estimates, their intervals, per-group resource counts, and timings. The first assigns one country to each of two simulated processors. The second assigns countries 0 and 1 to one processor and country 2 to the other.

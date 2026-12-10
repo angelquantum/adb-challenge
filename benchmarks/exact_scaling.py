@@ -20,8 +20,8 @@ import matplotlib
 import numpy as np
 
 from quantum.baselines import monte_carlo
-from quantum.circuits import gate_counts, grover_operator, oracle
 from quantum.iqae import GroverModel, iqae
+from quantum.monolithic.circuits import gate_counts, grover_operator, oracle
 from quantum.portfolio import PortfolioModel, adb_portfolio, brute_force, exact_targets
 
 matplotlib.use("Agg")

@@ -137,7 +137,7 @@ def task_tradeoff(kind: str, n: int, target: str, value: float, eps_rel: float, 
 
 
 def task_counts(n: int, target: str) -> list[dict]:
-    from quantum.circuits import ft_counts, gate_counts, grover_operator, oracle
+    from quantum.monolithic.circuits import ft_counts, gate_counts, grover_operator, oracle
 
     m = PortfolioModel(adb_portfolio(n))
     A = oracle(m, target)
@@ -149,7 +149,7 @@ def task_counts(n: int, target: str) -> list[dict]:
 
 
 def circuits_step(quick: bool) -> None:
-    from quantum.circuits import CircuitSampler, grover_operator, objective_probability, oracle
+    from quantum.monolithic.circuits import CircuitSampler, grover_operator, objective_probability, oracle
 
     for n, kinds in ((2, ("lookup", "scalable")), (3, ("scalable",))):
         m = PortfolioModel(adb_portfolio(n))

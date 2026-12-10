@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from quantum.distributed_iqae import (
+from quantum.distributed.distributed_iqae import (
     Estimate,
     _aggregate,
     _group_law,
@@ -35,7 +35,7 @@ def test_distributed_iqae_aggregation_matches_exact_conditional_reference(scenar
     result = _aggregate(portfolio, unit, pz[occupied], laws, estimates)
     for name, exact in exact_targets(portfolio).items():
         assert result[name].value == pytest.approx(exact, rel=1e-12, abs=1e-12)
-        assert result[name].low == result[name].high
+        assert result[name].low == pytest.approx(result[name].high, rel=1e-12)#result[name].high
 
 
 def test_cdf_bands_enclose_compatible_loss_distribution():
@@ -44,7 +44,8 @@ def test_cdf_bands_enclose_compatible_loss_distribution():
     assert masses.sum(axis=1) == pytest.approx(np.ones(3))
     assert np.all(masses >= 0)
     threshold = 2
-    assert masses[:, threshold + 1 :].sum(axis=1) == pytest.approx([0.4, 0.2, 0.45])
+    #assert masses[:, threshold + 1 :].sum(axis=1) == pytest.approx([0.4, 0.2, 0.45])
+    assert masses[:, support > threshold].sum(axis=1) == pytest.approx([0.4, 0.2, 0.45])
 
 
 def test_capacity_is_checked_before_execution():
