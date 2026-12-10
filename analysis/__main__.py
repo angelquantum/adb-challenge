@@ -37,6 +37,7 @@ STEPS: list[tuple[str, Callable[[argparse.Namespace], dict]]] = [
     ("quantum.stratified.circuit_strata", lambda a: {}),
     ("quantum.hardware", lambda a: {}),                      # needs qjlb
     ("engine", lambda a: dict(portfolios=a.portfolio, seed=a.seed)),
+    ("figures", lambda a: {}),                                # needs out/figure_data.json
 ]
 
 
