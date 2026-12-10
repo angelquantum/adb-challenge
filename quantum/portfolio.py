@@ -5,8 +5,10 @@ source produced and whether shared rain occurred. By default one source hits eve
 (the brief's model): 10 shock states z = 2K + J. With `groups`, each source hits only its
 member countries (a fault line, a basin), so the state is (K_1..K_G, J): 2 * 5^G states.
 K_g is capped at 4 because four shared quakes exhaust every member's sub-limit. Each
-country keeps its total quake rate (brief step 3); its own-only rate is what is left after
-its groups. The exact solver, the samplers and distributed IQAE all use this factorization.
+country keeps its contract rates (brief step 3): its own-only events are what is left after
+its groups. A group's quakes pay with the member's own size mix w_i unless the group gives
+its own sizes (shared catalogue events tend to be larger). The exact solver, the samplers
+and distributed IQAE all use this factorization.
 """
 from __future__ import annotations
 
@@ -61,8 +63,9 @@ class Portfolio:
     rain_share: float = 0.25  # c_r = share * min_i mu_i
     years: int = 3
     threshold: float = 80e6  # T
-    # shared quake sources ((member indices), rate per year); None = one source over all at c
-    groups: tuple[tuple[tuple[int, ...], float], ...] | None = None
+    # shared quake sources: ((member indices), rate per year[, sizes]); None = one source over
+    # all countries at rate c. sizes[j] = P(1..4 quarter steps) in member j; default w_i.
+    groups: tuple[tuple, ...] | None = None
 
     @property
     def n(self) -> int:
@@ -83,20 +86,24 @@ class Portfolio:
         return np.array(lam), Lam, c, mu, self.rain_share * mu.min()
 
 
-    def quake_sources(self) -> tuple[np.ndarray, np.ndarray]:
-        """Shared quake sources: membership A[g, i] in {0, 1} and rate[g] per year.
-        Checks that no country's shared rate exceeds its total rate Lambda_i."""
-        _, Lam, c, _, _ = self.rates()
-        if self.groups is None:
-            A, rate = np.ones((1, self.n), dtype=int), np.array([c])
-        else:
-            A = np.zeros((len(self.groups), self.n), dtype=int)
-            for g, (members, _) in enumerate(self.groups):
-                A[g, list(members)] = 1
-            rate = np.array([r for _, r in self.groups], dtype=float)
-        if (rate < 0).any() or (A.T @ rate > Lam + 1e-15).any():
-            raise ValueError("shared quake rates must be >= 0 and at most each member's Lambda_i")
-        return A, rate
+    def quake_sources(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Shared quake sources and what is left for each country:
+        A[g, i] membership, rate[g] per year, size[g, i, k-1] = P(k quarter steps in member i)
+        and own[i, k-1] = rate of country i's own-only events paying k steps."""
+        lam, Lam, c, _, _ = self.rates()
+        w = lam / Lam[:, None]
+        groups = [(range(self.n), c)] if self.groups is None else self.groups
+        A = np.zeros((len(groups), self.n), dtype=int)
+        rate = np.array([g[1] for g in groups], dtype=float).reshape(-1)
+        size = np.zeros((len(groups), self.n, K_CAP))
+        for g, grp in enumerate(groups):
+            members = list(grp[0])
+            A[g, members] = 1
+            size[g, members] = np.asarray(grp[2], dtype=float) if len(grp) > 2 else w[members]
+        own = lam - np.einsum("g,gik->ik", rate, size)
+        if (rate < 0).any() or (own < -1e-12).any():
+            raise ValueError("shared quake rates must be >= 0 and leave each country nonnegative own rates")
+        return A, rate, size, np.maximum(own, 0.0)
 
 
 def adb_portfolio(n: int, scenario: str | Scenario = "adb-base") -> Portfolio:
@@ -137,42 +144,45 @@ def _add_event(p: np.ndarray, w: np.ndarray) -> np.ndarray:
 MAX_SHOCK_STATES = 2 * 5**8  # exact listing limit: beyond this many shock states use sampling
 
 
-def country_tables(pf: Portfolio) -> tuple[np.ndarray, np.ndarray]:
-    """P(shared rain J) and table[i, m, J, x] = P(country i term outcome x | m shared quakes
-    hit i (0..4, capped), shared rain J). Shared events draw their size from w_i like own ones."""
-    lam, Lam, _, mu, c_r = pf.rates()
-    A, rate = pf.quake_sources()
-    Y = pf.years
-    pJ = np.array([np.exp(-c_r * Y), -np.expm1(-c_r * Y)])
-    table = np.zeros((pf.n, K_CAP + 1, 2, 5, 2))  # [i, m, J, q, r]
-    own_rate = Lam - A.T @ rate
-    for i in range(pf.n):
-        w = lam[i] / Lam[i]
-        eq = [_own_eq_pmf(own_rate[i] * w, Y)]
-        for _ in range(K_CAP):
-            eq.append(_add_event(eq[-1], w))
-        p_own = -np.expm1(-(mu[i] - c_r) * Y)
-        for m in range(K_CAP + 1):
-            table[i, m, 0] = np.outer(eq[m], [1 - p_own, p_own])
-            table[i, m, 1] = np.outer(eq[m], [0.0, 1.0])
-    return pJ, table.reshape(pf.n, K_CAP + 1, 2, N_OUTCOME)
+def _cap_conv(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """pmf of min(X + Y, 4) for independent X, Y on 0..4 (last axis; other axes broadcast)."""
+    out = np.zeros(np.broadcast_shapes(x.shape, y.shape))
+    for a in range(K_CAP + 1):
+        for b in range(K_CAP + 1):
+            out[..., min(a + b, K_CAP)] += x[..., a] * y[..., b]
+    return out
 
 
 def shock_model(pf: Portfolio) -> tuple[np.ndarray, np.ndarray]:
     """(P(z) over the shock states, cond[i, z, x] = P(country i outcome x | z)).
     z = 2 * (K_1 + 5 K_2 + 25 K_3 + ...) + J, so one source gives z = 2K + J (10 states)."""
-    A, rate = pf.quake_sources()
+    _, _, _, mu, c_r = pf.rates()
+    A, rate, size, own = pf.quake_sources()
     G, Y = len(rate), pf.years
     if 2 * 5**G > MAX_SHOCK_STATES:
         raise ValueError(f"{G} shared sources = {2 * 5**G:,} shock states: too many to list exactly")
-    pJ, table = country_tables(pf)
     pK = np.array([poisson.pmf(np.arange(K_CAP), r * Y) for r in rate]).reshape(G, K_CAP)
     pK = np.column_stack([pK, np.maximum(0.0, 1 - pK.sum(axis=1))])  # K >= 4 lumped into 4
-    Ks = np.array(list(itertools.product(range(K_CAP + 1), repeat=G)), dtype=int).reshape(5**G, G)[:, ::-1]  # K_1 fastest
+    Ks = np.array(list(itertools.product(range(K_CAP + 1), repeat=G)), dtype=int).reshape(5**G, G)[:, ::-1]
     pKs = np.prod(pK[np.arange(G), Ks], axis=1) if G else np.ones(1)
-    m = np.minimum(Ks @ A, K_CAP)  # shared quakes hitting each country, per state
+    pJ = np.array([np.exp(-c_r * Y), -np.expm1(-c_r * Y)])
     pz = np.outer(pKs, pJ).ravel()
-    cond = table[np.arange(pf.n)[:, None, None], m.T[:, :, None], np.arange(2)[None, None, :]]
+
+    cond = np.zeros((pf.n, 5**G, 2, 5, 2))  # [i, K_1..K_G (K_1 fastest), J, q, r]
+    for i in range(pf.n):
+        quake = _own_eq_pmf(own[i], Y)[None, :]  # quake steps given the counts of groups so far
+        for g in range(G):
+            if A[g, i]:  # pw[K] = steps after K events of this group's size in country i
+                pw = [np.eye(K_CAP + 1)[0]]
+                for _ in range(K_CAP):
+                    pw.append(_add_event(pw[-1], size[g, i]))
+                quake = _cap_conv(quake[None, :, :], np.array(pw)[:, None, :])
+            else:
+                quake = np.broadcast_to(quake, (K_CAP + 1,) + quake.shape)
+            quake = quake.reshape(-1, K_CAP + 1)  # K_g becomes the slowest index
+        p_own = -np.expm1(-(mu[i] - c_r) * Y)
+        cond[i, :, 0] = quake[:, :, None] * np.array([1 - p_own, p_own])
+        cond[i, :, 1] = quake[:, :, None] * np.array([0.0, 1.0])
     return pz, cond.reshape(pf.n, len(pz), N_OUTCOME)
 
 
@@ -255,27 +265,26 @@ def brute_force(pf: Portfolio) -> dict[str, float]:
     """Targets from the full joint chains on 5^n x 2^n states (small n only)."""
     if pf.n > 5:
         raise ValueError("brute force is limited to n <= 5")
-    lam, Lam, _, mu, c_r = pf.rates()
-    A_src, rate = pf.quake_sources()
+    _, _, _, mu, c_r = pf.rates()
+    A_src, rate, size, own = pf.quake_sources()
     n, Y = pf.n, pf.years
-    w = lam / Lam[:, None]
-    own_rate = Lam - A_src.T @ rate
 
     states = list(itertools.product(range(5), repeat=n))
     index = {s: k for k, s in enumerate(states)}
     G = np.zeros((len(states), len(states)))
     sources = []  # per source: (rate, members, [(sizes, prob)])
-    for a, r in zip(A_src, rate, strict=True):
+    for g, (a, r) in enumerate(zip(A_src, rate, strict=True)):
         members = np.flatnonzero(a)
         combos = list(itertools.product(range(1, 5), repeat=len(members)))
-        sources.append((r, members, [(ks, np.prod([w[i, k - 1] for i, k in zip(members, ks)])) for ks in combos]))
+        sources.append((r, members, [(ks, np.prod([size[g, i, k - 1] for i, k in zip(members, ks)]))
+                                     for ks in combos]))
     for s in states:
         i0 = index[s]
         for i in range(n):
             for k in range(1, 5):
                 t = list(s)
                 t[i] = min(t[i] + k, 4)
-                G[i0, index[tuple(t)]] += own_rate[i] * w[i, k - 1]
+                G[i0, index[tuple(t)]] += own[i, k - 1]
         for r, members, combos in sources:
             if r <= 0:
                 continue

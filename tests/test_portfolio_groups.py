@@ -9,7 +9,7 @@ from quantum.portfolio import adb_portfolio, brute_force, exact_targets, shock_m
 
 
 def with_groups(pf, groups):
-    return replace(pf, groups=tuple((tuple(m), r) for m, r in groups))
+    return replace(pf, groups=tuple((tuple(g[0]), *g[1:]) for g in groups))
 
 
 def marginals(pf):
@@ -21,7 +21,7 @@ def marginals(pf):
 @pytest.mark.parametrize("n", [1, 2, 3])
 def test_default_equals_one_group_over_all(n):
     pf = adb_portfolio(n)
-    _, rate = pf.quake_sources()
+    rate = pf.quake_sources()[1]
     pz0, cond0 = shock_model(pf)
     pz1, cond1 = shock_model(with_groups(pf, [(range(n), rate[0])]))
     np.testing.assert_array_equal(pz0, pz1)
@@ -39,6 +39,7 @@ def test_brief_base_case_unchanged():
     [((0, 1), 0.004), ((1, 2), 0.003)],        # neighbouring pairs
     [((0, 1, 2), 0.002), ((0, 2), 0.005)],     # overlapping sizes
     [],                                         # no shared quakes at all
+    [((0, 1), 0.004, ((0, 0, 0.3, 0.7), (0.5, 0, 0, 0.5)))],  # own payout sizes per member
 ])
 def test_grouped_exact_matches_brute_force(groups):
     pf = with_groups(adb_portfolio(3), groups)

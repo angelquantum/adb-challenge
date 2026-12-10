@@ -26,6 +26,7 @@ import numpy as np
 from scipy.stats import poisson
 
 from analysis.catalogue.wb_stats import load_peril
+from quantum.portfolio import Country, Portfolio
 
 Q = 4  # payout unit is a quarter of the sublimit; 4 = fully paid
 SUBLIMIT_USD = 70e6  # earthquake sublimit per country, as in adb_terms.json
@@ -111,6 +112,37 @@ def sources_from_classes(
     stream = np.array([np.bincount(J[:, c], weights=W[:, background], minlength=Q + 1) for c in range(n)])
     stream[:, 0] = 0.0  # a stream event that pays nothing is no event
     return m, q, stream
+
+
+RAIN_PROB, RAIN_SHARE = 0.02, 0.25  # brief step 5, applied to every country (no rain data beyond KGZ/TJK)
+
+
+def pair_sources(data_dir: Path) -> tuple[list[str], np.ndarray, np.ndarray, list[list[int]]]:
+    """Countries, shared rates m[k], payout pmfs q[k, c, 0..4] and members of each shared
+    source, from the seismic catalogue with thresholds set to the contract rates."""
+    countries, rates, loss = load_peril(data_dir, "seismic")
+    terms = json.loads((data_dir / "adb_terms.json").read_text())
+    J = payout_quarters(loss, loss_thresholds(loss, rates[0], contract_rates(terms, countries)))
+    m, q, _, members = sources_from_pairs(J, rates)
+    return countries, m, q, members
+
+
+def build_portfolio(data_dir: Path, rain: bool = True, t_fraction: float = 0.5) -> Portfolio:
+    """The five real countries as one Portfolio (earthquake + precipitation).
+    Quakes: contract rates per country; shared sources = sets of countries real events pay
+    together, with their catalogue payout sizes; own-only events are the rest of each
+    contract. Rain: the brief's model (2% a year, 25% shared) for every country.
+    threshold = t_fraction of all earthquake sub-limits."""
+    terms = json.loads((data_dir / "adb_terms.json").read_text())
+    countries, m, q, members = pair_sources(data_dir)
+    tails = terms["annual_earthquake_exceedance_probabilities"]
+    mean = tuple(np.mean(list(tails.values()), axis=0))  # unpublished countries: average contract
+    rain_limit = float(terms["precipitation_sublimit_usd"][0])
+    cs = tuple(Country(c, eq_tail=tuple(tails.get(c, mean)), rho=0.0, rain_prob=RAIN_PROB if rain else 0.0,
+                       eq_limit=SUBLIMIT_USD, rain_limit=rain_limit) for c in countries)
+    groups = tuple((tuple(mem), float(m[k]), tuple(map(tuple, q[k, mem, 1:]))) for k, mem in enumerate(members))
+    return Portfolio(cs, rain_share=RAIN_SHARE, years=TERM_YEARS, groups=groups,
+                     threshold=t_fraction * len(cs) * SUBLIMIT_USD)
 
 
 # ------------------------------------------- capped payout distributions
