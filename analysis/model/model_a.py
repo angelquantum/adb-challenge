@@ -1,0 +1,399 @@
+"""Model A: ADB-style earthquake contracts for the five real countries.
+
+Earthquakes only, 3-year term. Each earthquake pays 0..4 quarters of a country's sublimit;
+quarters add up over the term and stop at 4 (ADB rule, qjlb/bond.py). Earthquake sources
+are Poisson: shared sources (rate m_k; given the source, countries are independent) and one
+own stream per country. The sources come from either
+  pairs    one shared source per set of countries that real events pay together (no fit)
+  classes  the shared LCA classes from catalogue/ (their bands end at USD 1.3bn, below the
+           UZB and KAZ contract thresholds, so joint payments come out too low)
+
+Checks: exact (condition on shared counts), mc (simulate every quake) and cmc (simulate
+only the shared counts, finish exactly) must agree, and a second exact method on all 5^n
+states must match. Compared with the real catalogue and with no dependence at all.
+
+The other model/ and compare/ files import the payout helpers and targets defined here.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+from scipy.stats import poisson
+
+from analysis.catalogue.wb_stats import load_peril
+
+Q = 4  # payout unit is a quarter of the sublimit; 4 = fully paid
+SUBLIMIT_USD = 70e6  # earthquake sublimit per country, as in adb_terms.json
+TERM_YEARS = 3
+T_FRACTIONS = (0.3, 0.5, 0.8)  # portfolio threshold T as a share of all sublimits
+COUNT_TAIL = 1e-13  # Poisson tail dropped per shared source in exact()
+
+
+# --------------------------------------------------- contract terms -> rates
+def jump_rates(tail: np.ndarray) -> np.ndarray:
+    """Annual P(>= 1, 2, 3, 4 quarters paid) -> rates r_1..r_4 of events paying j quarters.
+    Inverts the compound-Poisson series term by term, as earthquake_jump_rates in qjlb/bond.py."""
+    p0, p1, p2, p3, _ = -np.diff(np.r_[1, tail, 0])  # P(exactly 0..4 quarters in a year)
+    r1 = p1 / p0
+    r2 = p2 / p0 - r1**2 / 2
+    r3 = p3 / p0 - r1 * r2 - r1**3 / 6
+    r = np.array([r1, r2, r3, -np.log(p0) - r1 - r2 - r3])
+    if np.any(r < 0):
+        raise ValueError("annual probabilities do not give nonnegative jump rates")
+    return r
+
+
+def contract_rates(terms: dict, countries: list[str]) -> np.ndarray:
+    """rates[c, j-1] per country. Published for KGZ and TJK; other countries use their average."""
+    tails = {c: np.array(v) for c, v in terms["annual_earthquake_exceedance_probabilities"].items()}
+    mean = np.mean(list(tails.values()), axis=0)
+    return np.array([jump_rates(tails.get(c, mean)) for c in countries])
+
+
+# ------------------------------------------------- catalogue -> payouts
+def loss_thresholds(loss: np.ndarray, row_rate: float, r: np.ndarray) -> np.ndarray:
+    """a[c, q-1] = loss whose yearly exceedance rate equals r_q + ... + r_4, so the catalogue
+    pays at the contract's rates. All seismic rows have the same rate row_rate, so a rate is
+    a number of rows from the top."""
+    a = np.empty_like(r)
+    for c in range(loss.shape[1]):
+        ordered = np.sort(loss[:, c])[::-1]
+        for q in range(Q):
+            a[c, q] = ordered[int(round(r[c, q:].sum() / row_rate)) - 1]
+    return a
+
+
+def payout_quarters(loss: np.ndarray, a: np.ndarray) -> np.ndarray:
+    """J[row, c] = quarters paid by each event: how many thresholds its loss reaches."""
+    return np.column_stack(
+        [np.searchsorted(a[c], loss[:, c], side="right") for c in range(loss.shape[1])]
+    )
+
+
+# --------------------------------------------------- two ways to get sources
+def sources_from_pairs(
+    J: np.ndarray, rates: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[list[int]]]:
+    """m[k], q[k, c, j], stream[c, j] and the member countries of each shared source.
+    Events paying the same set of >= 2 countries form one shared source; events paying one
+    country form its stream. Payout sizes inside a shared source are taken as independent."""
+    n = J.shape[1]
+    paid = J > 0
+    codes = paid @ (1 << np.arange(n))  # set of paying countries as an integer
+    m, q, labels, stream = [], [], [], np.zeros((n, Q + 1))
+    for code in np.unique(codes[codes > 0]):
+        e = codes == code
+        members = [c for c in range(n) if code >> c & 1]
+        hist = np.array([np.bincount(J[e, c], weights=rates[e], minlength=Q + 1) for c in range(n)])
+        if len(members) == 1:
+            stream[members[0]] += hist[members[0]]
+        else:
+            m.append(rates[e].sum())
+            q.append(hist / rates[e].sum())
+            labels.append(members)
+    return np.array(m), np.array(q), stream, labels
+
+
+def sources_from_classes(
+    J: np.ndarray, W: np.ndarray, shared: list[int], background: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """m[k], q[k, c, j] for the shared LCA classes; stream[c, j] = rate of stream-c events
+    paying j >= 1 quarters. W[row, k] = rate * P(class k | row) from the LCA fit."""
+    n = J.shape[1]
+    m = W[:, shared].sum(axis=0)
+    q = np.array([[np.bincount(J[:, c], weights=W[:, k], minlength=Q + 1) for c in range(n)]
+                  for k in shared]) / m[:, None, None]
+    stream = np.array([np.bincount(J[:, c], weights=W[:, background], minlength=Q + 1) for c in range(n)])
+    stream[:, 0] = 0.0  # a stream event that pays nothing is no event
+    return m, q, stream
+
+
+# ------------------------------------------- capped payout distributions
+def cap_conv(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """pmf of min(X + Y, 4) for independent X, Y on 0..4 (last axis; other axes broadcast)."""
+    out = np.zeros(np.broadcast_shapes(x.shape, y.shape))
+    for i in range(Q + 1):
+        for j in range(Q + 1):
+            out[..., min(i + j, Q)] += x[..., i] * y[..., j]
+    return out
+
+
+def powers(q: np.ndarray, M: int) -> np.ndarray:
+    """Capped payout after 0..M shocks, each paying with pmf q[c, j]: shape (M + 1, n, 5)."""
+    out = np.zeros((M + 1,) + q.shape)
+    out[0, :, 0] = 1.0
+    for s in range(1, M + 1):
+        out[s] = cap_conv(out[s - 1], q)
+    return out
+
+
+def stream_pmf(stream: np.ndarray, years: float) -> np.ndarray:
+    """Capped payout per country from its own stream over the term: shape (n, 5)."""
+    out = np.zeros_like(stream)
+    out[:, 0] = 1.0
+    for j in range(1, Q + 1):
+        # quarters from size-j events: min(j * N, 4), N ~ Poisson(stream[:, j] * years)
+        s = np.zeros_like(stream)
+        for c in range(len(stream)):
+            top = -(-Q // j)  # ceil(Q / j): this many events already reach the cap
+            pr = poisson.pmf(np.arange(top), stream[c, j] * years)
+            s[c, j * np.arange(top)] = pr
+            s[c, Q] += 1 - pr.sum()
+        out = cap_conv(out, s)
+    return out
+
+
+# ---------------------------------------------------------------- targets
+def target_names() -> list[str]:
+    """Names of the columns returned by targets_given_pmf and targets_of_paths."""
+    return (["expected_loss_usd", "all_attached", "all_exhausted", "two_plus_attached"]
+            + [f"exceed_{f:.0%}" for f in T_FRACTIONS]
+            + [f"stop_loss_usd_{f:.0%}" for f in T_FRACTIONS])
+
+
+def portfolio_levels(n: int) -> list[float]:
+    """Total quarters that equal T, for each T fraction."""
+    return [f * n * Q for f in T_FRACTIONS]
+
+
+def targets_given_pmf(f: np.ndarray) -> np.ndarray:
+    """Targets when countries are independent with payout pmf f[..., c, j]; leading axes are
+    separate cases. Builds the pmf of the total and of the number of paying countries by
+    adding one country at a time."""
+    n = f.shape[-2]
+    total = np.ones(f.shape[:-2] + (1,))  # pmf of total quarters so far
+    hits = np.ones(f.shape[:-2] + (1,))  # pmf of paying countries so far
+    for c in range(n):
+        new = np.zeros(total.shape[:-1] + (total.shape[-1] + Q,))
+        for j in range(Q + 1):
+            new[..., j : j + total.shape[-1]] += total * f[..., c, j, None]
+        total = new
+        up = np.zeros(hits.shape[:-1] + (hits.shape[-1] + 1,))
+        up[..., :-1] += hits * f[..., c, 0, None]
+        up[..., 1:] += hits * (1 - f[..., c, 0, None])
+        hits = up
+    unit, s = SUBLIMIT_USD / Q, np.arange(total.shape[-1])
+    out = [unit * (total @ s), hits[..., n], f[..., Q].prod(axis=-1), hits[..., 2:].sum(axis=-1)]
+    out += [total @ (s > t + 1e-9) for t in portfolio_levels(n)]  # 1e-9: T can be a whole number
+    out += [unit * (total @ np.maximum(s - t, 0)) for t in portfolio_levels(n)]
+    return np.stack(out, axis=-1)
+
+
+def targets_of_paths(x: np.ndarray) -> np.ndarray:
+    """Targets for simulated payouts x[path, c] in quarters, one row per path."""
+    n, tot, unit = x.shape[1], x.sum(axis=1), SUBLIMIT_USD / Q
+    out = [unit * tot, (x > 0).all(axis=1), (x == Q).all(axis=1), (x > 0).sum(axis=1) >= 2]
+    out += [tot > t + 1e-9 for t in portfolio_levels(n)]
+    out += [unit * np.maximum(tot - t, 0) for t in portfolio_levels(n)]
+    return np.column_stack(out).astype(float)
+
+
+# ------------------------------------------------------- exact, mc, cmc
+def count_cases(m: np.ndarray, years: float, tail: float = COUNT_TAIL) -> tuple[np.ndarray, np.ndarray]:
+    """Every combination of shared-source counts (rows) and its Poisson probability.
+    Each source is cut where its Poisson tail drops below `tail`."""
+    tops = [int(poisson.isf(tail, r * years)) + 1 for r in m]
+    counts = np.array(list(itertools.product(*[range(t + 1) for t in tops])), dtype=int)
+    w = np.prod([poisson.pmf(counts[:, k], m[k] * years) for k in range(len(m))], axis=0)
+    return counts, w
+
+
+def conditional_pmf(
+    counts: np.ndarray, m: np.ndarray, q: np.ndarray, stream: np.ndarray, years: float
+) -> np.ndarray:
+    """Payout pmf f[case, country, quarters] given the shared-source counts of each case."""
+    f = np.broadcast_to(stream_pmf(stream, years), (len(counts),) + stream.shape)
+    for k in range(len(m)):
+        # powers(...)[counts[:, k]] picks, per case, the payout after that many shocks of k
+        f = cap_conv(f, powers(q[k], int(counts[:, k].max()))[counts[:, k]])
+    return f
+
+
+def conditional_targets(
+    counts: np.ndarray, m: np.ndarray, q: np.ndarray, stream: np.ndarray, years: float
+) -> np.ndarray:
+    """Exact targets given the shared-source counts, one row of counts per case."""
+    return targets_given_pmf(conditional_pmf(counts, m, q, stream, years))
+
+
+def exact(m: np.ndarray, q: np.ndarray, stream: np.ndarray, years: float) -> tuple[np.ndarray, int]:
+    """Sum over all shared-source counts, weighted by their Poisson probability.
+    Returns the targets and the number of count combinations."""
+    counts, w = count_cases(m, years)
+    return w @ conditional_targets(counts, m, q, stream, years), len(counts)
+
+
+def mc(
+    m: np.ndarray, q: np.ndarray, stream: np.ndarray, years: float, paths: int, rng: np.random.Generator
+) -> tuple[np.ndarray, np.ndarray]:
+    """Plain Monte Carlo of every earthquake: mean and standard error of each target."""
+    n = stream.shape[0]
+    x = np.zeros((paths, n), dtype=np.int64)
+    jq = np.arange(Q + 1)
+    for k in range(len(m)):
+        N = rng.poisson(m[k] * years, size=paths)  # shared by all countries
+        for c in range(n):
+            # split the N shocks by payout size, then sum the quarters
+            x[:, c] += rng.multinomial(N, q[k, c]) @ jq
+    for c in range(n):
+        x[:, c] += rng.poisson(stream[c] * years, size=(paths, Q + 1)) @ jq
+    g = targets_of_paths(np.minimum(x, Q))
+    return g.mean(axis=0), g.std(axis=0, ddof=1) / np.sqrt(paths)
+
+
+def cmc(
+    m: np.ndarray, q: np.ndarray, stream: np.ndarray, years: float, paths: int, rng: np.random.Generator
+) -> tuple[np.ndarray, np.ndarray]:
+    """Conditional MC: sample only the shared counts, finish each exactly. Repeated count
+    vectors are solved once (np.unique) and weighted by how often they were drawn."""
+    counts = np.column_stack([rng.poisson(r * years, size=paths) for r in m])
+    cells, reps = np.unique(counts, axis=0, return_counts=True)
+    g = conditional_targets(cells, m, q, stream, years)
+    mean = reps @ g / paths
+    var = reps @ (g - mean) ** 2 / (paths - 1)
+    return mean, np.sqrt(var / paths)
+
+
+# ------------------------------------------------ independent exact check
+def state_space_exact(vectors: np.ndarray, rates: np.ndarray, years: float) -> np.ndarray:
+    """Second exact method, from event payout vectors and their rates only: compound Poisson
+    on all 5^n capped payout states (sum over the number of events s)."""
+    n = vectors.shape[1]
+    shape = (Q + 1,) * n
+    states = np.array(list(np.ndindex(shape)))
+    keep = vectors.any(axis=1) & (rates > 0)
+    vectors, rates = vectors[keep], rates[keep]
+    lam = rates.sum()
+    # dest[v][state] = flat index of the state after an event with payout vector v
+    dest = [np.ravel_multi_index(np.minimum(states + v, Q).T, shape) for v in vectors]
+    dist = np.zeros(len(states))  # state distribution after s events
+    dist[0] = 1.0
+    total, done, s = np.zeros_like(dist), 0.0, 0
+    while done < 1 - 1e-15 and s < 200:
+        w = poisson.pmf(s, lam * years)
+        total, done, s = total + w * dist, done + w, s + 1
+        step = np.zeros_like(dist)
+        live = np.flatnonzero(dist)
+        for d, r in zip(dest, rates):
+            step += np.bincount(d[live], weights=dist[live] * r / lam, minlength=len(dist))
+        dist = step
+    return total @ targets_of_paths(states)
+
+
+def class_vectors(m: np.ndarray, q: np.ndarray, stream: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """All payout vectors the sources can produce, with their rates (input to state_space_exact)."""
+    n = stream.shape[0]
+    vecs = np.array(list(np.ndindex((Q + 1,) * n)))
+    rate = sum(m[k] * np.prod(q[k][np.arange(n), vecs], axis=1) for k in range(len(m)))
+    lookup = {tuple(v): i for i, v in enumerate(vecs)}
+    for c in range(n):
+        for j in range(1, Q + 1):
+            v = [0] * n
+            v[c] = j
+            rate[lookup[tuple(v)]] += stream[c, j]
+    return vecs, rate
+
+
+# ---------------------------------------------------------------- run
+def run(data_dir: Path, out: Path, source: str = "pairs", paths: int = 1_000_000, seed: int = 0) -> np.ndarray:
+    """Build Model A, check the methods agree, compare with the catalogue, and save
+    model_a_<source>.npz (read by engine and all_cases) and .json. Returns the exact targets.
+    source="classes" needs lca's and split_background's files in out."""
+    years = TERM_YEARS
+
+    countries, rates, loss = load_peril(data_dir, "seismic")
+    terms = json.loads((data_dir / "adb_terms.json").read_text())
+    r = contract_rates(terms, countries)
+    a = loss_thresholds(loss, rates[0], r)
+    J = payout_quarters(loss, a)
+    if source == "pairs":
+        m, q, stream, labels = sources_from_pairs(J, rates)
+        labels = ["+".join(countries[c] for c in mem) for mem in labels]
+    else:
+        cal = np.load(out / "calibrated_seismic.npz", allow_pickle=False)
+        fit = np.load(out / f"lca_seismic_K{int(cal['K'])}.npz", allow_pickle=False)
+        if cal["countries"].tolist() != countries or fit["countries"].tolist() != countries:
+            raise SystemExit("catalogue files list other countries than the data; rerun catalogue")
+        W = rates[:, None] * fit["gamma_cells"][fit["row_cell"]]
+        if not np.allclose(np.delete(W.sum(axis=0), cal["background_class"]), cal["shared_rate"], rtol=1e-4):
+            raise SystemExit("calibrated_seismic.npz does not match the LCA fit; rerun split_background")
+        m, q, stream = sources_from_classes(J, W, cal["shared_class"].tolist(), int(cal["background_class"]))
+        labels = [f"class {k}" for k in cal["shared_class"]]
+    n = len(countries)
+    out.mkdir(parents=True, exist_ok=True)
+
+    print(f"Model A: {n} countries, earthquakes only, {years} years, USD {SUBLIMIT_USD:,.0f} per country, source = {source}")
+    paying = (J > 0).sum(axis=1)
+    print(f"  of {len(J):,} events, {(paying > 0).sum():,} pay and {(paying > 1).sum()} pay in more than one country")
+    print("  shared sources (per 10,000 years): " + ", ".join(f"{l} {v / rates[0]:.0f}" for l, v in zip(labels, m)))
+    print("\nthresholds: loss (USD m) that pays 1, 2, 3, 4 quarters, and yearly P(any payment)")
+    for c, name in enumerate(countries):
+        rate_c = rates[J[:, c] > 0].sum()
+        src = "published" if name in terms["annual_earthquake_exceedance_probabilities"] else "average"
+        print(f"  {name}  " + " ".join(f"{v / 1e6:>7.0f}" for v in a[c])
+              + f"   P = {1 - np.exp(-rate_c):.4f} ({src} {1 - np.exp(-r[c].sum()):.4f})")
+
+    names = target_names()
+    t0 = time.perf_counter()
+    ex, n_counts = exact(m, q, stream, years)
+    t_ex = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    mc_mean, mc_se = mc(m, q, stream, years, paths, np.random.default_rng(seed))
+    t_mc = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    cm_mean, cm_se = cmc(m, q, stream, years, paths, np.random.default_rng(seed + 1))
+    t_cm = time.perf_counter() - t0
+    ss = state_space_exact(*class_vectors(m, q, stream), years)
+
+    def zscore(mean: np.ndarray, se: np.ndarray) -> np.ndarray:
+        """(estimate - exact) / standard error, 0 where the estimate has no spread."""
+        return np.divide(mean - ex, se, out=np.zeros_like(ex), where=se > 0)
+
+    z_mc, z_cm = zscore(mc_mean, mc_se), zscore(cm_mean, cm_se)
+    print(f"\nagreement: {n_counts} count combinations; {paths:,} paths; "
+          f"exact {t_ex:.2f}s, mc {t_mc:.2f}s, cmc {t_cm:.2f}s")
+    print(f"  {'target':>20} {'exact':>12} {'mc':>12} {'z':>6} {'cmc':>12} {'z':>6} {'se_mc/se_cmc':>12}")
+    for i, nm in enumerate(names):
+        gain = f"{mc_se[i] / cm_se[i]:.1f}" if mc_se[i] > 0 and cm_se[i] > 0 else "no hits"
+        print(f"  {nm:>20} {ex[i]:>12.5g} {mc_mean[i]:>12.5g} {z_mc[i]:>6.1f} {cm_mean[i]:>12.5g} {z_cm[i]:>6.1f} {gain:>12}")
+    gap = np.abs(ss / ex - 1).max()
+    zmax = max(np.abs(z_mc).max(), np.abs(z_cm).max())
+    print(f"  two exact methods: largest relative gap {gap:.1e}  ->  {'pass' if gap < 1e-8 else 'FAIL'}")
+    print(f"  mc and cmc vs exact: largest |z| {zmax:.1f}  ->  {'pass' if zmax < 4 else 'FAIL'}")
+
+    # reference points: the real events as they are, and the same marginals with no sharing
+    vec, inv = np.unique(J, axis=0, return_inverse=True)
+    cat = state_space_exact(vec, np.bincount(inv.ravel(), weights=rates), years)
+    solo = np.array([np.bincount(J[:, c], weights=rates, minlength=Q + 1) for c in range(n)])
+    solo[:, 0] = 0.0
+    ind = targets_given_pmf(stream_pmf(solo, years))
+    print("\ncross-check: Model A against the real events and against no dependence")
+    print(f"  {'target':>20} {'independent':>12} {'Model A':>12} {'catalogue':>12} {'A/cat - 1':>10} {'A/ind - 1':>10}")
+    for i, nm in enumerate(names):
+        print(f"  {nm:>20} {ind[i]:>12.5g} {ex[i]:>12.5g} {cat[i]:>12.5g} {ex[i] / cat[i] - 1:>10.1%} {ex[i] / ind[i] - 1:>10.1%}")
+
+    h = 1 - q[:, :, 0]  # P(country pays | shared source fires)
+    lam2 = np.einsum("k,kc,kd->cd", m, h, h)
+    lam = rates @ (J > 0)
+    print("\n  same-earthquake payments per 10,000 years (pairs): Model A / real events")
+    for c, d in itertools.combinations(range(n), 2):
+        both = (J[:, c] > 0) & (J[:, d] > 0)
+        print(f"    {countries[c]}-{countries[d]}  {lam2[c, d] / rates[0]:>6.1f} / {both.sum():>3d}")
+    K, Tj = countries.index("KGZ"), countries.index("TJK")
+    real = rates[(J[:, K] > 0) & (J[:, Tj] > 0)].sum() / lam[K]
+    adb = terms["same_event_conditional_trigger_probabilities"]["TJK_given_KGZ"]
+    print(f"  P(TJK pays | KGZ pays, same earthquake): Model A {lam2[K, Tj] / lam[K]:.4f}, real events {real:.4f}, ADB {adb:.4f}")
+
+    np.savez_compressed(out / f"model_a_{source}.npz", countries=np.array(countries), years=years,
+                        sublimit_usd=SUBLIMIT_USD, thresholds_usd=a, shared_rate=m, shared_q=q,
+                        stream_rate=stream, targets=np.array(names), exact=ex)
+    (out / f"model_a_{source}.json").write_text(json.dumps(
+        {nm: dict(independent=ind[i], model_a=ex[i], catalogue=cat[i], mc=mc_mean[i], mc_se=mc_se[i],
+                  cmc=cm_mean[i], cmc_se=cm_se[i]) for i, nm in enumerate(names)}, indent=2, default=float))
+    print(f"\nwrote {out}/model_a_{source}.npz and .json")
+    return ex
