@@ -22,8 +22,18 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.stats import poisson
 
-from analysis.model.model_a import SUBLIMIT_USD, TERM_YEARS, Q, contract_rates, portfolio_levels, target_names
+from analysis.model.model_a import (
+    SUBLIMIT_USD,
+    TERM_YEARS,
+    Q,
+    Rain,
+    average_portfolio,
+    contract_rates,
+    loss_targets_of,
+    target_names,
+)
 from analysis.model.overlap import family, mc, windows
+from quantum.portfolio import rain_of
 
 DELTA = 1e-5
 MAX_STATES = 300_000
@@ -129,22 +139,22 @@ def merged_exact(A: np.ndarray, mu: float, G: np.ndarray, budget: float) -> tupl
     return P.sum(axis=0), peak
 
 
-def loss_targets(dist: np.ndarray, n: int) -> np.ndarray:
-    """Expected loss, P(loss > T) and stop-loss for each T, from the loss distribution."""
-    s, unit = np.arange(len(dist)), SUBLIMIT_USD / Q
-    return np.array([unit * (dist @ s)] + [dist @ (s > t + 1e-9) for t in portfolio_levels(n)]
-                    + [unit * (dist @ np.maximum(s - t, 0)) for t in portfolio_levels(n)])
+def loss_targets(dist: np.ndarray, n: int, rain: Rain | None = None) -> np.ndarray:
+    """Expected loss, P(loss > T) and stop-loss for each T, from the distribution of total
+    earthquake quarters (rain added exactly, see model_a.loss_targets_of)."""
+    return np.array(loss_targets_of(dist, n, rain), dtype=float)
 
 
 # ---------------------------------------------------------------- MC cost
 def mc_time(
-    A: np.ndarray, mu: float, q: np.ndarray, own: np.ndarray, years: float, paths: int, seed: int
+    A: np.ndarray, mu: float, q: np.ndarray, own: np.ndarray, years: float, paths: int, seed: int,
+    rain: Rain | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float, float, np.ndarray]:
     """MC estimates and standard errors, seconds to reach the harness tolerance on every
     target, seconds for a 1-in-a-million loss at 5%, and the harness floors."""
     n, names = A.shape[1], target_names()
     t0 = time.perf_counter()
-    est, se = mc(A, mu, q, own, years, paths, np.random.default_rng(seed))
+    est, se = mc(A, mu, q, own, years, paths, np.random.default_rng(seed), rain)
     per_path = (time.perf_counter() - t0) / paths
     # harness tolerance per target: relative, but never below an absolute floor
     usd = np.array([x.startswith(("exp", "stop")) for x in names])
@@ -160,9 +170,10 @@ def mc_time(
 def run(
     data_dir: Path, out: Path, ns: list[int] = (20, 40), ws: list[int] = (2, 3, 5, 10),
     fs: list[float] = (1, 3, 10), share: float = 0.5, budget: float = 60.0, paths: int = 200_000,
-    seed: int = 0,
+    seed: int = 0, with_rain: bool = True,
 ) -> list[dict]:
-    """Map exact and MC cost over layout x n x f x w; write limits.json."""
+    """Map exact and MC cost over layout x n x f x w; write limits.json. Rain: the brief's
+    model for every country (added exactly to the earthquake solver's loss distribution)."""
     out.mkdir(parents=True, exist_ok=True)
     years, names = TERM_YEARS, target_names()
     terms = json.loads((data_dir / "adb_terms.json").read_text())
@@ -172,7 +183,8 @@ def run(
     rows = []
     for layout in ("neighbours", "mixed"):
         for n in ns:
-            print(f"\n{layout}, n = {n}, s = {share}")
+            rain = rain_of(average_portfolio(terms, n)) if with_rain else None
+            print(f"\n{layout}, n = {n}, s = {share}, {'earthquake + rain' if with_rain else 'earthquake only'}")
             print(f"{'f':>4} {'pay/yr':>7} {'w':>3} {'entries':>8} {'exact s':>8} {'P(loss>50%)':>12} {'MC s':>7} {'MC rare s':>9} {'|z|':>5}", flush=True)
             for f in fs:
                 r = base * f
@@ -182,10 +194,10 @@ def run(
                     t0 = time.perf_counter()
                     try:
                         dist, peak = merged_exact(A, mu, G, budget)
-                        sec, ex = time.perf_counter() - t0, loss_targets(dist, n)
+                        sec, ex = time.perf_counter() - t0, loss_targets(dist, n, rain)
                     except TooHard:
                         dist, peak, sec, ex = None, None, None, None
-                    est, se, t_mc, t_rare, floor = mc_time(A, mu, q, own, years, paths, seed + 1)
+                    est, se, t_mc, t_rare, floor = mc_time(A, mu, q, own, years, paths, seed + 1, rain)
                     z = None
                     if ex is not None:  # check exact against MC on targets above the harness floor
                         ok = (ex >= floor[pick]) & (se[pick] > 0)

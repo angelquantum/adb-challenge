@@ -127,6 +127,16 @@ def pair_sources(data_dir: Path) -> tuple[list[str], np.ndarray, np.ndarray, lis
     return countries, m, q, members
 
 
+def average_portfolio(terms: dict, n: int, rain: bool = True) -> Portfolio:
+    """n identical countries with the average published contract, no shared quakes; the
+    synthetic families use it for their rain (quantum.portfolio.rain_of)."""
+    tails = tuple(np.mean(list(terms["annual_earthquake_exceedance_probabilities"].values()), axis=0))
+    c = Country("average", eq_tail=tails, rho=0.0, rain_prob=RAIN_PROB if rain else 0.0, eq_limit=SUBLIMIT_USD,
+                rain_limit=float(terms["precipitation_sublimit_usd"][0]))
+    return Portfolio((c,) * n, rain_share=RAIN_SHARE, years=TERM_YEARS, groups=(),
+                     threshold=0.5 * n * SUBLIMIT_USD)
+
+
 def build_portfolio(data_dir: Path, rain: bool = True, t_fraction: float = 0.5) -> Portfolio:
     """The five real countries as one Portfolio (earthquake + precipitation).
     Quakes: contract rates per country; shared sources = sets of countries real events pay
@@ -193,35 +203,95 @@ def portfolio_levels(n: int) -> list[float]:
     return [f * n * Q for f in T_FRACTIONS]
 
 
-def targets_given_pmf(f: np.ndarray) -> np.ndarray:
-    """Targets when countries are independent with payout pmf f[..., c, j]; leading axes are
-    separate cases. Builds the pmf of the total and of the number of paying countries by
-    adding one country at a time."""
+# Rain = (P(shared rain J = 0, 1), p_own[c], rain sub-limit USD), from quantum.portfolio.rain_of.
+# Rain is independent of earthquakes, and given J the countries' rain is independent, so the
+# solvers work in earthquake quarters and rain enters here, exactly, when targets are formed.
+# rain=None: earthquakes only, and "exhausted" = all earthquake quarters paid.
+Rain = tuple[np.ndarray, np.ndarray, float]
+
+
+def count_pmf(p: np.ndarray) -> np.ndarray:
+    """pmf of how many of the independent events p[..., c] happen (leading axes = cases)."""
+    out = np.ones(p.shape[:-1] + (1,))
+    for c in range(p.shape[-1]):
+        up = np.zeros(out.shape[:-1] + (out.shape[-1] + 1,))
+        up[..., :-1] += out * (1 - p[..., c, None])
+        up[..., 1:] += out * p[..., c, None]
+        out = up
+    return out
+
+
+def rain_states(rain: Rain | None, n: int) -> list[tuple[float, np.ndarray]]:
+    """(P(J), P(country c's rain triggers | J)) for J = 0, 1; one dry state without rain."""
+    if rain is None:
+        return [(1.0, np.zeros(n))]
+    pJ, p_own, _ = rain
+    return [(pJ[0], p_own), (pJ[1], np.ones(n))]
+
+
+def loss_targets_of(total: np.ndarray, n: int, rain: Rain | None) -> list[np.ndarray]:
+    """Expected loss, P(loss > T) and stop-loss per T, from the pmf of total earthquake
+    quarters (last axis). With rain, loss = quarter * a + rain limit * b, b = rain triggers:
+    P(loss > T) = sum_b P(b) P(a > T/quarter - b * limit/quarter), the same for stop-loss."""
+    unit, s = SUBLIMIT_USD / Q, np.arange(total.shape[-1])
+    if rain is None:
+        return ([unit * (total @ s)] + [total @ (s > t + 1e-9) for t in portfolio_levels(n)]  # 1e-9: T can be whole
+                + [unit * (total @ np.maximum(s - t, 0)) for t in portfolio_levels(n)])
+    limit = rain[2]
+    cdf, m1 = np.cumsum(total, axis=-1), np.cumsum(total * s, axis=-1)
+    E, mass = m1[..., -1], cdf[..., -1, None]  # mass < 1 when a solver dropped unlikely cases
+    out = [0.0] * (1 + 2 * len(T_FRACTIONS))
+    for pj, pr in rain_states(rain, n):
+        R = count_pmf(pr)
+        out[0] = out[0] + pj * (unit * E + limit * pr.sum())
+        for i, t in enumerate(portfolio_levels(n)):
+            x = t - np.arange(n + 1) * limit / unit  # quake quarters still needed, per b
+            k = np.floor(x + 1e-9).astype(int)
+            kk = np.clip(k, 0, total.shape[-1] - 1)
+            tail = np.where(k < 0, mass, np.clip(mass - cdf[..., kk], 0, None))  # P(a > x)
+            excess = np.where(k < 0, E[..., None], E[..., None] - m1[..., kk]) - x * tail  # E[(a - x)+]
+            out[1 + i] = out[1 + i] + pj * (tail @ R)
+            out[1 + len(T_FRACTIONS) + i] = out[1 + len(T_FRACTIONS) + i] + pj * unit * (excess @ R)
+    return out
+
+
+def targets_given_pmf(f: np.ndarray, rain: Rain | None = None) -> np.ndarray:
+    """Targets when countries are independent with earthquake payout pmf f[..., c, j];
+    leading axes are separate cases. Builds the pmf of the total quarters by adding one
+    country at a time; payment counts per rain state from count_pmf."""
     n = f.shape[-2]
     total = np.ones(f.shape[:-2] + (1,))  # pmf of total quarters so far
-    hits = np.ones(f.shape[:-2] + (1,))  # pmf of paying countries so far
     for c in range(n):
         new = np.zeros(total.shape[:-1] + (total.shape[-1] + Q,))
         for j in range(Q + 1):
             new[..., j : j + total.shape[-1]] += total * f[..., c, j, None]
         total = new
-        up = np.zeros(hits.shape[:-1] + (hits.shape[-1] + 1,))
-        up[..., :-1] += hits * f[..., c, 0, None]
-        up[..., 1:] += hits * (1 - f[..., c, 0, None])
-        hits = up
-    unit, s = SUBLIMIT_USD / Q, np.arange(total.shape[-1])
-    out = [unit * (total @ s), hits[..., n], f[..., Q].prod(axis=-1), hits[..., 2:].sum(axis=-1)]
-    out += [total @ (s > t + 1e-9) for t in portfolio_levels(n)]  # 1e-9: T can be a whole number
-    out += [unit * (total @ np.maximum(s - t, 0)) for t in portfolio_levels(n)]
-    return np.stack(out, axis=-1)
+    attached, exhausted, two_plus = 0.0, 0.0, 0.0
+    for pj, pr in rain_states(rain, n):
+        pays = count_pmf(1 - f[..., 0] * (1 - pr))  # a country pays: quake or rain
+        attached = attached + pj * pays[..., n]
+        two_plus = two_plus + pj * pays[..., 2:].sum(axis=-1)
+        exhausted = exhausted + pj * (f[..., Q] * (pr if rain is not None else 1.0)).prod(axis=-1)
+    loss = loss_targets_of(total, n, rain)
+    return np.stack([loss[0], attached, exhausted, two_plus] + loss[1:], axis=-1)
 
 
-def targets_of_paths(x: np.ndarray) -> np.ndarray:
-    """Targets for simulated payouts x[path, c] in quarters, one row per path."""
-    n, tot, unit = x.shape[1], x.sum(axis=1), SUBLIMIT_USD / Q
-    out = [unit * tot, (x > 0).all(axis=1), (x == Q).all(axis=1), (x > 0).sum(axis=1) >= 2]
-    out += [tot > t + 1e-9 for t in portfolio_levels(n)]
-    out += [unit * np.maximum(tot - t, 0) for t in portfolio_levels(n)]
+def sample_rain(rain: Rain, paths: int, n: int, rng: np.random.Generator) -> np.ndarray:
+    """Rain triggers r[path, c]: shared rain (all countries) or the country's own."""
+    pJ, p_own, _ = rain
+    return (rng.random(paths) < pJ[1])[:, None] | (rng.random((paths, n)) < p_own)
+
+
+def targets_of_paths(x: np.ndarray, r: np.ndarray | None = None, rain_limit: float = 0.0) -> np.ndarray:
+    """Targets for simulated payouts x[path, c] in quarters (and rain triggers r), one row per path."""
+    n, unit = x.shape[1], SUBLIMIT_USD / Q
+    wet = np.zeros_like(x, dtype=bool) if r is None else r
+    loss = unit * x.sum(axis=1) + rain_limit * wet.sum(axis=1)
+    pays = (x > 0) | wet
+    full = (x == Q) & (wet if r is not None else True)
+    out = [loss, pays.all(axis=1), full.all(axis=1), pays.sum(axis=1) >= 2]
+    out += [loss > unit * t + 1e-3 for t in portfolio_levels(n)]  # 1e-3 USD: T can be reached exactly
+    out += [np.maximum(loss - unit * t, 0) for t in portfolio_levels(n)]
     return np.column_stack(out).astype(float)
 
 
@@ -247,21 +317,24 @@ def conditional_pmf(
 
 
 def conditional_targets(
-    counts: np.ndarray, m: np.ndarray, q: np.ndarray, stream: np.ndarray, years: float
+    counts: np.ndarray, m: np.ndarray, q: np.ndarray, stream: np.ndarray, years: float, rain: Rain | None = None
 ) -> np.ndarray:
     """Exact targets given the shared-source counts, one row of counts per case."""
-    return targets_given_pmf(conditional_pmf(counts, m, q, stream, years))
+    return targets_given_pmf(conditional_pmf(counts, m, q, stream, years), rain)
 
 
-def exact(m: np.ndarray, q: np.ndarray, stream: np.ndarray, years: float) -> tuple[np.ndarray, int]:
+def exact(
+    m: np.ndarray, q: np.ndarray, stream: np.ndarray, years: float, rain: Rain | None = None
+) -> tuple[np.ndarray, int]:
     """Sum over all shared-source counts, weighted by their Poisson probability.
     Returns the targets and the number of count combinations."""
     counts, w = count_cases(m, years)
-    return w @ conditional_targets(counts, m, q, stream, years), len(counts)
+    return w @ conditional_targets(counts, m, q, stream, years, rain), len(counts)
 
 
 def mc(
-    m: np.ndarray, q: np.ndarray, stream: np.ndarray, years: float, paths: int, rng: np.random.Generator
+    m: np.ndarray, q: np.ndarray, stream: np.ndarray, years: float, paths: int, rng: np.random.Generator,
+    rain: Rain | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Plain Monte Carlo of every earthquake: mean and standard error of each target."""
     n = stream.shape[0]
@@ -274,18 +347,20 @@ def mc(
             x[:, c] += rng.multinomial(N, q[k, c]) @ jq
     for c in range(n):
         x[:, c] += rng.poisson(stream[c] * years, size=(paths, Q + 1)) @ jq
-    g = targets_of_paths(np.minimum(x, Q))
+    r = sample_rain(rain, paths, n, rng) if rain is not None else None
+    g = targets_of_paths(np.minimum(x, Q), r, rain[2] if rain is not None else 0.0)
     return g.mean(axis=0), g.std(axis=0, ddof=1) / np.sqrt(paths)
 
 
 def cmc(
-    m: np.ndarray, q: np.ndarray, stream: np.ndarray, years: float, paths: int, rng: np.random.Generator
+    m: np.ndarray, q: np.ndarray, stream: np.ndarray, years: float, paths: int, rng: np.random.Generator,
+    rain: Rain | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Conditional MC: sample only the shared counts, finish each exactly. Repeated count
     vectors are solved once (np.unique) and weighted by how often they were drawn."""
     counts = np.column_stack([rng.poisson(r * years, size=paths) for r in m])
     cells, reps = np.unique(counts, axis=0, return_counts=True)
-    g = conditional_targets(cells, m, q, stream, years)
+    g = conditional_targets(cells, m, q, stream, years, rain)
     mean = reps @ g / paths
     var = reps @ (g - mean) ** 2 / (paths - 1)
     return mean, np.sqrt(var / paths)

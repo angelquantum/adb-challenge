@@ -186,6 +186,17 @@ def shock_model(pf: Portfolio) -> tuple[np.ndarray, np.ndarray]:
     return pz, cond.reshape(pf.n, len(pz), N_OUTCOME)
 
 
+def rain_of(pf: Portfolio) -> tuple[np.ndarray, np.ndarray, float]:
+    """Rain over the term: P(shared rain J = 0, 1), p_own[i] = P(country i's own rain
+    triggers) and the rain sub-limit (must be the same for every country)."""
+    _, _, _, mu, c_r = pf.rates()
+    limits = {c.rain_limit for c in pf.countries}
+    if len(limits) != 1:
+        raise ValueError("rain_of needs one rain sub-limit for all countries")
+    Y = pf.years
+    return np.array([np.exp(-c_r * Y), -np.expm1(-c_r * Y)]), -np.expm1(-(mu - c_r) * Y), limits.pop()
+
+
 def outcome_losses(pf: Portfolio) -> np.ndarray:
     """loss[i, x]: principal loss of country i for term outcome x = 2q + r (brief eq. 7)."""
     q, r = np.arange(N_OUTCOME) // 2, np.arange(N_OUTCOME) % 2

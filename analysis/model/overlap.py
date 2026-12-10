@@ -27,14 +27,18 @@ from analysis.model.model_a import (
     SUBLIMIT_USD,
     TERM_YEARS,
     Q,
+    Rain,
+    average_portfolio,
     cap_conv,
     contract_rates,
     powers,
+    sample_rain,
     stream_pmf,
     target_names,
     targets_given_pmf,
     targets_of_paths,
 )
+from quantum.portfolio import rain_of
 
 DELTA = 1e-6  # neglected probability; the harness floor for probabilities is 1e-4
 CHUNK = 20_000  # placements per batch, to bound memory
@@ -92,7 +96,7 @@ def placements(K: int, S: int) -> Iterator[np.ndarray]:
         yield np.array(buf)
 
 
-def exact(A: np.ndarray, mu: float, G: np.ndarray) -> tuple[np.ndarray, np.ndarray, int, int]:
+def exact(A: np.ndarray, mu: float, G: np.ndarray, rain: Rain | None = None) -> tuple[np.ndarray, np.ndarray, int, int]:
     """Sum over placements of Poisson weight x exact targets given the placement.
     Returns targets, the standard deviation of one conditional-MC sample, S, and the
     number of placements."""
@@ -102,7 +106,7 @@ def exact(A: np.ndarray, mu: float, G: np.ndarray) -> tuple[np.ndarray, np.ndarr
     for counts in placements(K, S):
         # independent Poisson counts per window, computed in logs
         w = np.exp(counts.sum(axis=1) * np.log(mu) - K * mu - LOG_FACT[counts].sum(axis=1))
-        g = targets_given_pmf(G[np.minimum(counts @ A, Q)])  # counts @ A = hits per country
+        g = targets_given_pmf(G[np.minimum(counts @ A, Q)], rain)  # counts @ A = hits per country
         total, second = total + w @ g, second + w @ g**2
     sd = np.sqrt(np.maximum(second - total**2, 0))
     return total, sd, S, comb(K + S, S)
@@ -145,38 +149,42 @@ def loss_pmf(hits: np.ndarray, G: np.ndarray) -> np.ndarray:
     return total
 
 
-def independent(n: int, G0: np.ndarray) -> np.ndarray:
+def independent(n: int, G0: np.ndarray, rain: Rain | None = None) -> np.ndarray:
     """Targets of n independent countries, each with payout pmf G0."""
-    return targets_given_pmf(np.repeat(G0[None, :], n, axis=0))
+    return targets_given_pmf(np.repeat(G0[None, :], n, axis=0), rain)
 
 
 # ---------------------------------------------------------------- sampling
-def cmc(A: np.ndarray, mu: float, G: np.ndarray, paths: int, rng: np.random.Generator) -> np.ndarray:
+def cmc(
+    A: np.ndarray, mu: float, G: np.ndarray, paths: int, rng: np.random.Generator, rain: Rain | None = None
+) -> np.ndarray:
     """Conditional MC: sample shocks per window, finish exactly. Equal hit vectors are solved once."""
     counts = rng.poisson(mu, size=(paths, len(A)))
     cells, reps = np.unique(np.minimum(counts @ A, Q), axis=0, return_counts=True)
-    g = np.concatenate([targets_given_pmf(G[cells[i : i + CHUNK]]) for i in range(0, len(cells), CHUNK)])
+    g = np.concatenate([targets_given_pmf(G[cells[i : i + CHUNK]], rain) for i in range(0, len(cells), CHUNK)])
     return reps @ g / paths
 
 
 def mc(
     A: np.ndarray, mu: float, q: np.ndarray, own: np.ndarray, years: float, paths: int,
-    rng: np.random.Generator,
+    rng: np.random.Generator, rain: Rain | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Plain MC of every shock: mean and standard error of each target."""
     n, jq = A.shape[1], np.arange(Q + 1)
     m = rng.poisson(mu, size=(paths, len(A))) @ A  # shared shocks per country
     x = rng.multinomial(m, q) @ jq + rng.poisson(own * years, size=(paths, n, Q + 1)) @ jq
-    g = targets_of_paths(np.minimum(x, Q))
+    r = sample_rain(rain, paths, n, rng) if rain is not None else None
+    g = targets_of_paths(np.minimum(x, Q), r, rain[2] if rain is not None else 0.0)
     return g.mean(axis=0), g.std(axis=0, ddof=1) / np.sqrt(paths)
 
 
 # ---------------------------------------------------------------- run
 def run(
     data_dir: Path, out: Path, ns: list[int] = (5, 10, 20), shares: list[float] = (0.05, 0.5),
-    paths: int = 200_000, seed: int = 0,
+    paths: int = 200_000, seed: int = 0, with_rain: bool = True,
 ) -> list[dict]:
     """Sweep n, share s and window w; check exact against MC and CMC; write overlap.json.
+    Rain: the brief's model for every country, added exactly (model_a.loss_targets_of).
     Real events share 0.043 on average; ADB's KGZ-TJK pair shares 0.075."""
     out.mkdir(parents=True, exist_ok=True)
     years = TERM_YEARS
@@ -190,7 +198,8 @@ def run(
     rows = []
     for s in shares:
         for n in ns:
-            ind = independent(n, family(n, 1, 0.0, r, years)[4][0])
+            rain = rain_of(average_portfolio(terms, n)) if with_rain else None
+            ind = independent(n, family(n, 1, 0.0, r, years)[4][0], rain)
             print(f"\nn = {n}, shared fraction s = {s}")
             print(f"{'w':>3} {'shocks':>7} {'S':>2} {'placements':>10} {'seconds':>8} " + " ".join(f"{names[i]:>17}" for i in show)
                   + f" {'exp. loss gap':>13} {'|z| mc':>7} {'cmc':>5}")
@@ -199,7 +208,7 @@ def run(
                 A, mu, q, own, G = family(n, w, s, r, years)
                 t0 = time.perf_counter()
                 if len(A):
-                    ex, sd, S, N = exact(A, mu, G)
+                    ex, sd, S, N = exact(A, mu, G, rain)
                 else:
                     ex, S, N = ind, 0, 1
                 dt = time.perf_counter() - t0
@@ -209,9 +218,9 @@ def run(
                     # smaller ones count as zero and are too rare to test by sampling
                     usd = np.array([x.startswith(("exp", "stop")) for x in names])
                     test = ex >= np.where(usd, 1e-5 * SUBLIMIT_USD * n, 1e-4)
-                    est, se = mc(A, mu, q, own, years, paths, np.random.default_rng(seed))
+                    est, se = mc(A, mu, q, own, years, paths, np.random.default_rng(seed), rain)
                     zs.append((np.abs(est - ex)[test] / se[test]).max())
-                    est = cmc(A, mu, G, paths, np.random.default_rng(seed + 1))
+                    est = cmc(A, mu, G, paths, np.random.default_rng(seed + 1), rain)
                     zs.append((np.abs(est - ex)[test] * np.sqrt(paths) / sd[test]).max())
                 gap = ex[0] / ind[0] - 1  # expected loss must not depend on the overlap
                 print(f"{w:>3} {len(A) * mu if len(A) else 0:>7.3f} {S:>2} {N:>10,} {dt:>8.2f} "
