@@ -26,7 +26,7 @@ import numpy as np
 from scipy.stats import poisson
 
 from analysis.catalogue.wb_stats import load_peril
-from quantum.portfolio import Country, Portfolio
+from quantum.portfolio import Country, Portfolio, rain_of
 
 Q = 4  # payout unit is a quarter of the sublimit; 4 = fully paid
 SUBLIMIT_USD = 70e6  # earthquake sublimit per country, as in adb_terms.json
@@ -496,11 +496,23 @@ def run(data_dir: Path, out: Path, source: str = "pairs", paths: int = 1_000_000
     adb = terms["same_event_conditional_trigger_probabilities"]["TJK_given_KGZ"]
     print(f"  P(TJK pays | KGZ pays, same earthquake): Model A {lam2[K, Tj] / lam[K]:.4f}, real events {real:.4f}, ADB {adb:.4f}")
 
+    # earthquake + rain: the brief's rain model for every country, added exactly (rain_of)
+    rain = rain_of(average_portfolio(terms, n))
+    ex_rain = exact(m, q, stream, years, rain)[0]
+    rm, rse = mc(m, q, stream, years, paths, np.random.default_rng(seed + 2), rain)
+    z_rain = np.divide(rm - ex_rain, rse, out=np.zeros_like(ex_rain), where=rse > 0)
+    print(f"\nearthquake + rain (P(rain) {RAIN_PROB:.0%} a year per country, {RAIN_SHARE:.0%} shared)")
+    print(f"  {'target':>20} {'earthquake':>12} {'+ rain':>12} {'mc':>12} {'z':>6}")
+    for i, nm in enumerate(names):
+        print(f"  {nm:>20} {ex[i]:>12.5g} {ex_rain[i]:>12.5g} {rm[i]:>12.5g} {z_rain[i]:>6.1f}")
+    print(f"  mc vs exact with rain: largest |z| {np.abs(z_rain).max():.1f}  ->  {'pass' if np.abs(z_rain).max() < 4 else 'FAIL'}")
+
     np.savez_compressed(out / f"model_a_{source}.npz", countries=np.array(countries), years=years,
                         sublimit_usd=SUBLIMIT_USD, thresholds_usd=a, shared_rate=m, shared_q=q,
-                        stream_rate=stream, targets=np.array(names), exact=ex)
+                        stream_rate=stream, targets=np.array(names), exact=ex, exact_rain=ex_rain)
     (out / f"model_a_{source}.json").write_text(json.dumps(
         {nm: dict(independent=ind[i], model_a=ex[i], catalogue=cat[i], mc=mc_mean[i], mc_se=mc_se[i],
-                  cmc=cm_mean[i], cmc_se=cm_se[i]) for i, nm in enumerate(names)}, indent=2, default=float))
+                  cmc=cm_mean[i], cmc_se=cm_se[i], model_a_rain=ex_rain[i], mc_rain=rm[i], mc_rain_se=rse[i])
+         for i, nm in enumerate(names)}, indent=2, default=float))
     print(f"\nwrote {out}/model_a_{source}.npz and .json")
     return ex
