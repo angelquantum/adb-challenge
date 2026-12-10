@@ -1,0 +1,11 @@
+{
+  "track": "angelq_groups",
+  "name": "40 countries, irregular groups of 5",
+  "countries": 40,
+  "layout": "mixed",
+  "group_size": 5,
+  "shared_fraction": 0.5,
+  "payment_frequency": 1.0,
+  "threshold_fraction": 0.3,
+  "seed": 0
+}
