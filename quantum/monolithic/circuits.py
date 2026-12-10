@@ -18,7 +18,7 @@ from dataclasses import dataclass
 import numpy as np
 import pennylane as qml
 
-from ..portfolio import TARGETS, PortfolioModel
+from ..portfolio import N_SHOCK, TARGETS, PortfolioModel
 
 DEVICES = ("lightning.qubit", "default.qubit")
 DEFAULT_DEVICE = DEVICES[0]
@@ -81,6 +81,8 @@ def _cascade(ops: list, controls, targets, cond: np.ndarray) -> None:
 
 def state_preparation(m: PortfolioModel) -> tuple[list, range, list[range]]:
     """Build the shared-shock preparation and return its wire registers."""
+    if len(m.pz) != N_SHOCK:
+        raise NotImplementedError("the cascade loads one shared quake source; grouped portfolios are not supported")
     lat = range(4)
     regs = [range(4 + 4 * i, 8 + 4 * i) for i in range(m.n)]
     ops = []

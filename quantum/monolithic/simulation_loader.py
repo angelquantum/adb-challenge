@@ -81,6 +81,8 @@ class SimulationLoader:
     """Wire layout, inputs and arithmetic blocks for one portfolio."""
 
     def __init__(self, pf: Portfolio):
+        if pf.groups is not None:
+            raise NotImplementedError("the simulation loader models one shared quake source; groups are not supported")
         self.pf, self.n = pf, pf.n
         self.model = PortfolioModel(pf)
         lam, Lam, c, mu, c_r = pf.rates()

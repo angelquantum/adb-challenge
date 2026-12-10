@@ -1,0 +1,59 @@
+"""Shared quake sources that hit only some countries (Portfolio.groups)."""
+
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from quantum.portfolio import adb_portfolio, brute_force, exact_targets, shock_model
+
+
+def with_groups(pf, groups):
+    return replace(pf, groups=tuple((tuple(m), r) for m, r in groups))
+
+
+def marginals(pf):
+    """P(country i outcome x), summed over the shock states."""
+    pz, cond = shock_model(pf)
+    return np.einsum("z,izx->ix", pz, cond)
+
+
+@pytest.mark.parametrize("n", [1, 2, 3])
+def test_default_equals_one_group_over_all(n):
+    pf = adb_portfolio(n)
+    _, rate = pf.quake_sources()
+    pz0, cond0 = shock_model(pf)
+    pz1, cond1 = shock_model(with_groups(pf, [(range(n), rate[0])]))
+    np.testing.assert_array_equal(pz0, pz1)
+    np.testing.assert_array_equal(cond0, cond1)
+
+
+def test_brief_base_case_unchanged():
+    t = exact_targets(adb_portfolio(2))
+    assert t["expected_loss"] == pytest.approx(10.06e6, rel=1e-3)
+    assert t["all_pay"] == pytest.approx(0.04414, rel=1e-3)
+    assert t["exceedance"] == pytest.approx(0.01205, rel=1e-3)
+
+
+@pytest.mark.parametrize("groups", [
+    [((0, 1), 0.004), ((1, 2), 0.003)],        # neighbouring pairs
+    [((0, 1, 2), 0.002), ((0, 2), 0.005)],     # overlapping sizes
+    [],                                         # no shared quakes at all
+])
+def test_grouped_exact_matches_brute_force(groups):
+    pf = with_groups(adb_portfolio(3), groups)
+    ours, ref = exact_targets(pf), brute_force(pf)
+    for k in ours:
+        assert ours[k] == pytest.approx(ref[k], rel=1e-9, abs=1e-15), k
+
+
+def test_grouping_keeps_each_country_marginal():
+    pf = adb_portfolio(3)
+    grouped = with_groups(pf, [((0, 1), 0.004), ((1, 2), 0.003)])
+    np.testing.assert_allclose(marginals(grouped), marginals(with_groups(pf, [])), atol=1e-14)
+
+
+def test_rates_are_checked():
+    pf = adb_portfolio(2)
+    with pytest.raises(ValueError):
+        shock_model(with_groups(pf, [((0, 1), 1.0)]))  # more than Lambda_i
