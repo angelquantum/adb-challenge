@@ -1,0 +1,23 @@
+"""Our exact solver, fed through the adapter, must equal the harness exact on every ADB case."""
+
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+qjlb_cli = pytest.importorskip("qjlb.cli")
+from adapters.qjlb import exact_targets, portfolio_from_qjlb  # noqa: E402
+
+SUITE = Path(os.environ.get("QJLB_SUITE", "private-evaluation/suite")) / "cases"
+CASES = sorted(SUITE.glob("*.json"))
+
+
+@pytest.mark.parametrize("path", CASES, ids=[p.stem for p in CASES])
+def test_matches_harness_exact(path):
+    model, _ = qjlb_cli.load_model(str(path))
+    if model.config["track"] != "adb_drb":
+        pytest.skip("World Bank track not modelled")
+    ref = qjlb_cli.methods_for(model)["exact"](model, 0, 0)["estimates"]
+    ours = exact_targets(portfolio_from_qjlb(model))
+    np.testing.assert_allclose(ours, [ref[n]["estimate"] for n in model.metric_names], rtol=1e-9)

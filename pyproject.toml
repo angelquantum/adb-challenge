@@ -18,3 +18,6 @@ pythonpath = ["."]
 [tool.ruff.lint.per-file-ignores]
 # printed figure text uses typographic minus and multiplication signs on purpose
 "benchmarks/figures.py" = ["RUF001"]
+
+[tool.setuptools.packages.find]
+include = ["quantum*", "classical*", "adapters*", "benchmarks*", "analysis*"]
