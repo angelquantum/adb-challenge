@@ -88,7 +88,7 @@ def collect(out: Path) -> list[dict]:
 def show(rows: list[dict], rel: float = 0.01) -> None:
     """Print the table at one accuracy (robust layouts left to the files)."""
     cols = ("best_classical", "best_quantum", "gain_vs_brief", "gain_vs_rbmc")
-    print(f"\nqueries for {rel:.0%} relative error")
+    print(f"\nqueries for {rel * 100:g}% relative error")
     print(f"  {'portfolio':>26} {'target':>22} {'value':>9} " + " ".join(f"{m:>10}" for m in METHODS) + "  best classical / quantum, gain vs brief, vs RB-MC")
     for r in rows:
         if r["rel"] != rel or "layout" in r["portfolio"]:
