@@ -122,6 +122,42 @@ def reference(
     return out
 
 
+def rb_mc(
+    A: np.ndarray, mu: float, G: np.ndarray, tg: tuple, rng: np.random.Generator, rel: float, rain: Rain | None = None,
+    pilot: int = 50, batch: int = 500, max_samples: int = 5_000_000, chunk: int = 4000,
+) -> tuple[float, float, int]:
+    """Rao-Blackwell MC (RB-MC) for one target. Per number of shared shocks S: list where they
+    land exactly when the ways are few, else draw landings (Neyman allocation) and finish each
+    exactly. Stops at standard error <= rel x estimate. Returns estimate, standard error, samples."""
+    K = len(A)
+    t = {"t": tg}
+    fixed, todo, w, N, m1, m2 = 0.0, [], [], [], [], []
+    for S in range(max_shocks(K, mu) + 1):
+        hits, v, listed = landings(A, mu, S, rng, pilot)
+        g = np.concatenate([moments(hits[i : i + chunk], G, t, rain)[0][:, 0] for i in range(0, len(hits), chunk)])
+        if listed:
+            fixed += poisson.pmf(S, K * mu) * (v @ g)
+        else:
+            todo.append(S)
+            w.append(poisson.pmf(S, K * mu))
+            N.append(len(g))
+            m1.append(g.sum())
+            m2.append((g**2).sum())
+    w, N, m1, m2 = (np.array(x, float) for x in (w, N, m1, m2))
+    while True:
+        sd = np.sqrt(np.maximum(m2 / N - (m1 / N) ** 2, 0))
+        est, se = fixed + w @ (m1 / N), np.sqrt((w**2 * sd**2 / N).sum())
+        if se <= rel * est or N.sum() >= max_samples or w @ sd == 0:
+            return float(est), float(se), int(N.sum())
+        share = w * sd / (w @ sd)  # Neyman allocation
+        for j in np.flatnonzero(share * batch >= 0.5):
+            count = int(np.ceil(share[j] * batch))
+            g = moments(landings(A, mu, todo[j], rng, count)[0], G, t, rain)[0][:, 0]
+            N[j] += count
+            m1[j] += g.sum()
+            m2[j] += (g**2).sum()
+
+
 # ---------------------------------------------------------------- brief's samplers
 def yearly_tilt(
     A: np.ndarray, mu: float, q: np.ndarray, own: np.ndarray, targets: dict, rng: np.random.Generator, samples: int = 20_000,

@@ -16,12 +16,11 @@ import time
 from pathlib import Path
 
 import numpy as np
-from scipy.stats import poisson
 
-from analysis.compare.all_cases import UNIT, loss_values, moments, target
+from analysis.compare.all_cases import UNIT, loss_values, rb_mc, target
 from analysis.model import limits
 from analysis.model.model_a import TERM_YEARS, Q, Rain, average_portfolio, contract_rates, sample_rain
-from analysis.model.overlap import family, max_shocks
+from analysis.model.overlap import family
 from quantum.portfolio import rain_of
 from quantum.resources import t_count
 from quantum.stratified.iqae import ideal, one_case
@@ -30,42 +29,9 @@ REL = 0.05  # relative error wanted
 T_RATES = (1e6, 1e8)  # logical T gates per second
 
 
-def smart_mc(
-    A: np.ndarray, mu: float, G: np.ndarray, t: float, rng: np.random.Generator, rel: float = REL,
-    pilot: int = 300, batch: int = 2000, max_samples: int = 2_000_000, rain: Rain | None = None,
-) -> tuple[float, float, int]:
-    """P(L > T) = sum_S P(S shared shocks) * E[exact tail | where S shocks land]; t in quarters.
-    Returns estimate, standard error and samples used."""
-    K, n = A.shape
-    top = max_shocks(K, mu)
-    w = poisson.pmf(np.arange(top + 1), K * mu)  # total shocks over all groups is Poisson(K mu)
-    N, m1, m2 = np.zeros(top + 1), np.zeros(top + 1), np.zeros(top + 1)  # count, sum, sum of squares
-    tail = {"tail": target("tail", t, n)}
-
-    def draw(S: int, count: int) -> None:
-        """count samples of where S shocks land (each picks a group uniformly)."""
-        hits = np.zeros((count, n), dtype=np.int64)
-        for _ in range(S):
-            hits += A[rng.integers(0, K, count)]
-        g = moments(np.minimum(hits, Q), G, tail, rain)[0][:, 0]
-        N[S] += count
-        m1[S] += g.sum()
-        m2[S] += (g**2).sum()
-
-    draw(0, 1)  # no shocks: one landing, exact
-    for S in range(1, top + 1):
-        draw(S, pilot)
-    while True:
-        mean = m1 / N
-        var = np.maximum(m2 / N - mean**2, 0)
-        est = w @ mean
-        se = np.sqrt((w**2 * var / N).sum())
-        if se <= rel * est or N.sum() >= max_samples:
-            return est, se, int(N.sum())
-        share = w * np.sqrt(var)  # Neyman allocation: samples in proportion to weight x spread
-        for S in np.flatnonzero(share > 0):
-            k = int(np.ceil(batch * share[S] / share.sum()))
-            draw(S, k)
+def smart_mc(A: np.ndarray, mu: float, G: np.ndarray, t: float, rng: np.random.Generator, rain: Rain | None) -> tuple[float, float, int]:
+    """P(L > T) by RB-MC (all_cases.rb_mc) at REL; t in quarters. Estimate, standard error, samples."""
+    return rb_mc(A, mu, G, target("tail", t, A.shape[1]), rng, REL, rain, pilot=300, batch=2000, max_samples=2_000_000)
 
 
 def plain_mc_speed(
@@ -129,7 +95,7 @@ def run(
     for frac in (0.3, 0.5, 0.6):
         t = frac * nc * Q
         p = dist @ loss_values(target("tail", t, nc), len(dist), nc, rain)[0]
-        e = np.array([smart_mc(A, mu, G, t, np.random.default_rng(100 + i), rain=rain)[0] for i in range(10)])
+        e = np.array([smart_mc(A, mu, G, t, np.random.default_rng(100 + i), rain)[0] for i in range(10)])
         print(f"  T = {frac:.0%}: exact {p:.3e}, smart MC mean {e.mean():.3e}, relative RMSE {np.sqrt(np.mean((e / p - 1) ** 2)):.1%}")
 
     _, mu, q, own, G = family(n, w, share, r, years)
@@ -143,7 +109,7 @@ def run(
     for i, frac in enumerate(fractions):
         rng = np.random.default_rng(seed + 10 + i)
         t0 = time.perf_counter()
-        p, se, N = smart_mc(A, mu, G, frac * n * Q, rng, rain=rain)
+        p, se, N = smart_mc(A, mu, G, frac * n * Q, rng, rain)
         t_smart = time.perf_counter() - t0
         calls, kmax, rmse = iqae_cost(p, rng)
         tc, rot, tof, qubits = t_count(n, w, K, kmax, rain=rain is not None)

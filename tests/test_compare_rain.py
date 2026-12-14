@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from analysis.compare import all_cases as ac
-from analysis.model import model_a, overlap
+from analysis.model import limits, model_a, overlap
 from quantum.portfolio import exact_targets, rain_of
 
 DATA = Path(os.environ.get("ADB_HARNESS", Path(__file__).parents[2] / "adb-challenge-quantum-joint-loss-scenario-public-main")) / "data"
@@ -71,3 +71,38 @@ def test_reference_matches_portfolio(setup):
     assert got[3] == pytest.approx(want["exceedance"], rel=1e-9, abs=dropped)
     assert got[4] == pytest.approx(want["stop_loss"], rel=1e-9, abs=dropped * top)
     assert got[6] == pytest.approx(want["all_exhausted"], rel=1e-9, abs=dropped)
+
+
+def test_rb_mc_listed_is_exact(setup):
+    """4 countries: every landing is listed, so RB-MC is the reference sum with no samples."""
+    terms, A, mu, G, rain = setup
+    n = A.shape[1]
+    targets = targets_for(n, rain[2])
+    ref = ac.reference(A, mu, G, targets, np.random.default_rng(0), samples=1000, rain=rain)
+    want = sum(x["weight"] * x["mean"] for x in ref)
+    for i, tg in enumerate(targets.values()):
+        est, se, used = ac.rb_mc(A, mu, G, tg, np.random.default_rng(1), 0.01, rain)
+        assert est == pytest.approx(want[i], rel=1e-12) and se == 0 and used == 0
+
+
+def test_rb_mc_sampled_matches_exact(setup):
+    """12 countries in groups of 3, 5 times ADB's paying rates, loss > 70%: most of the answer
+    comes from sampled landings. 20 runs at 2% against story merging (tightened, as in corner):
+    their relative RMSE is within the 2% and the error bars are about right."""
+    terms = setup[0]
+    n, w = 12, 3
+    r = model_a.contract_rates(terms, ["average"])[0] * 5
+    _, mu, _, _, G = overlap.family(n, w, 0.5, r, model_a.TERM_YEARS)
+    A, rain = limits.groups("mixed", n, w, 0), rain_of(model_a.average_portfolio(terms, n))
+    saved = limits.DELTA
+    try:
+        limits.DELTA = 1e-12
+        dist, _ = limits.merged_exact(A, mu, G, 60)
+    finally:
+        limits.DELTA = saved
+    tg = ac.target("tail", 0.7 * n * Q, n, rain[2])
+    exact = float(dist @ ac.loss_values(tg, len(dist), n, rain)[0])
+    runs = np.array([ac.rb_mc(A, mu, G, tg, np.random.default_rng(s), 0.02, rain) for s in range(20)])
+    assert (runs[:, 2] > 0).all()
+    assert np.sqrt(np.mean((runs[:, 0] / exact - 1) ** 2)) < 0.02
+    assert np.sqrt(np.mean(((runs[:, 0] - exact) / runs[:, 1]) ** 2)) < 2

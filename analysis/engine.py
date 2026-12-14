@@ -34,7 +34,7 @@ from analysis.compare import all_cases as ac
 from analysis.compare.queries_adb import budget_for, estimates_by_budget
 from analysis.model import limits, model_a
 from analysis.model.model_a import Rain
-from analysis.model.overlap import as_family, landings
+from analysis.model.overlap import as_family
 from quantum.portfolio import TARGETS, Portfolio, exact_targets, rain_of
 from quantum.resources import t_count
 
@@ -90,36 +90,6 @@ def solve_exact(title: str, pf: Portfolio, names: list[str] | None = None) -> li
 
 
 # ---------------------------------------------------------------- large portfolios
-def run_smart(
-    A: np.ndarray, mu: float, G: np.ndarray, tg: tuple, i: int, ref: list[dict], rel: float, rng: np.random.Generator,
-    rain: Rain | None = None, batch: int = 500,
-) -> tuple[float, float, int]:
-    """Rao-Blackwell MC: exact for few shocks, best-allocated samples for the rest.
-    tg: the target, i: its column in ref. Returns estimate, standard error, samples."""
-    fixed = sum(x["weight"] * x["mean"][i] for x in ref if x["listed"])
-    todo = [x for x in ref if not x["listed"]]
-    w = np.array([x["weight"] for x in todo])
-    N, m1, m2 = (np.zeros(len(todo)) for _ in range(3))
-
-    def draw(j: int, count: int) -> None:
-        """count more samples of case j, accumulated into N, m1, m2."""
-        v = ac.moments(landings(A, mu, todo[j]["S"], rng, count)[0], G, {"t": tg}, rain)[0][:, 0]
-        N[j] += count
-        m1[j] += v.sum()
-        m2[j] += (v**2).sum()
-
-    for j in range(len(todo)):
-        draw(j, 50)
-    while True:
-        sd = np.sqrt(np.maximum(m2 / N - (m1 / N) ** 2, 0))
-        est, se = fixed + w @ (m1 / N), np.sqrt((w**2 * sd**2 / N).sum())
-        if se <= rel * est or N.sum() > 5e6:
-            return est, se, int(N.sum())
-        share = w * sd / (w @ sd)  # Neyman allocation
-        for j in np.flatnonzero(share * batch >= 0.5):
-            draw(j, int(np.ceil(share[j] * batch)))
-
-
 def run_quantum(
     ref: list[dict], tg: tuple, i: int, queries: int, rng: np.random.Generator, ranges: tuple | None = None,
 ) -> tuple[float, int]:
@@ -212,7 +182,7 @@ def solve_groups(title: str, pf: Portfolio, kp: int, kf: int, accuracy: float, b
             est, used = run_quantum(big, t, i, int(np.ceil(row[pick])), rng, ranges)
             half = Z95 * accuracy * est
         else:  # RB-MC also stands in for a brief sampler: same answer, fewer samples
-            est, se, used = run_smart(A, mu, G, t, i, ref, accuracy, rng, rain)
+            est, se, used = ac.rb_mc(A, mu, G, t, rng, accuracy, rain)
             pick, half = "RB-MC", Z95 * se
         print(f"  {k:>16} {rival:>13} {row[rival] / row[quantum]:>11.1f}x | {pick:>11} {est:>11.4g} {used:>9,} {est / check[i] - 1:>+7.2%}")
         results.append(dict(target=k, estimate=float(est), low=float(max(est - half, 0)), high=float(est + half), method=pick,
