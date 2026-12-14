@@ -60,3 +60,14 @@ def test_as_family_refuses_mixed_countries():
     pf = model_a.build_portfolio(DATA)  # five different countries, three pair sources
     with pytest.raises(ValueError):
         overlap.as_family(pf)
+
+
+def test_rb_iqae_run_lands_near_the_truth():
+    """run_quantum with proven ranges (RB+IQAE): a few-shock case known, two inside their
+    ranges; the simulated estimate is close to the truth and spends the budget."""
+    ref = [dict(weight=0.5, mean=[0.01], listed=True), dict(weight=0.3, mean=[0.2], listed=False),
+           dict(weight=0.2, mean=[0.6], listed=False)]
+    lo, hi = np.array([0.0, 0.1, 0.4]), np.array([0.05, 0.3, 0.9])
+    truth = 0.5 * 0.01 + 0.3 * 0.2 + 0.2 * 0.6
+    est, used = engine.run_quantum(ref, ("pay", 1, 1.0), 0, 2000, np.random.default_rng(0), (lo, hi))
+    assert abs(est / truth - 1) < 0.05 and used >= 2000

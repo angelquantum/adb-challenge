@@ -4,7 +4,8 @@ earthquakes and rain, and each target gets the method that answers it:
   1. exact on the Portfolio's shock states, when they are few (ADB, the five countries)
   2. group portfolios: exact by story merging if it finishes within `budget` seconds (60 =
      harness limit); otherwise predict the queries of every method for the wanted accuracy
-     and run the cheapest: the brief's samplers, Rao-Blackwell MC (RB-MC) or IQAE split by shocks
+     and run the cheapest: the brief's samplers, Rao-Blackwell MC (RB-MC), IQAE split by shocks
+     or RB+IQAE (IQAE inside the proven range of each number of shocks, quantum/rb_iqae)
 Five targets: expected loss, joint payment, loss > T, stop-loss, joint exhaustion (= the full
 principal: earthquake and rain); with many countries "joint" = at least k of them (half pay,
 a quarter exhausted, unless the file sets joint_payment / joint_exhaustion).
@@ -38,6 +39,7 @@ from quantum.portfolio import TARGETS, Portfolio, exact_targets, rain_of
 from quantum.resources import t_count
 
 BRIEF = ("Monte Carlo", "stratified", "importance")  # Sobol gives no usable numbers for rare losses
+QUANTUM_AND_RB = ("RB-MC", "IQAE split", "RB+IQAE")
 PILOT = 4000  # reference samples per number of shocks, for the predictions
 REPS = 60  # simulated quantum runs per prediction
 EXACT_STATES = 2 * 5**4  # most shock states (2 x 5^sources) for the direct exact solver
@@ -118,11 +120,17 @@ def run_smart(
             draw(j, int(np.ceil(share[j] * batch)))
 
 
-def run_quantum(ref: list[dict], tg: tuple, i: int, queries: int, rng: np.random.Generator) -> tuple[float, int]:
-    """One simulated run of IQAE split by the number of shocks with this query budget:
-    estimate and queries spent."""
+def run_quantum(
+    ref: list[dict], tg: tuple, i: int, queries: int, rng: np.random.Generator, ranges: tuple | None = None,
+) -> tuple[float, int]:
+    """One simulated run with this query budget: IQAE split by the number of shocks, or with
+    ranges = (lo, hi) per number of shocks for this target, RB+IQAE. Estimate and queries spent."""
     w, listed = np.array([x["weight"] for x in ref]), np.array([x["listed"] for x in ref])
-    w, a, fixed, _ = ac.quantum_parts(w, np.array([x["mean"][i] for x in ref]) / tg[2], listed)
+    a = np.array([x["mean"][i] for x in ref]) / tg[2]
+    if ranges is None:
+        w, a, fixed, _ = ac.quantum_parts(w, a, listed)
+    else:
+        w, a, fixed, _ = ac.rb_iqae_parts(w, a, ranges[0][: len(ref)] / tg[2], ranges[1][: len(ref)] / tg[2], listed)
     # a round of IQAE is not split, so ask for a little more and stop at the first result that spent enough
     runs = estimates_by_budget(w, a, fixed, np.unique((queries * np.linspace(1, 3, 41)).astype(int)), rng)
     est, used = next((x for x in runs if x[1] >= queries), runs[-1])
@@ -163,7 +171,9 @@ def solve_groups(title: str, pf: Portfolio, kp: int, kf: int, accuracy: float, b
     except limits.TooHard:
         print(f"exact BREAKS (over {budget:g} s or {limits.MAX_STATES:,} stories in memory) -> sampling or quantum")
 
-    # predict the queries of every method
+    # predict the queries of every method; RB+IQAE needs each target's proven range per number of shocks
+    big = ac.reference(A, mu, G, targets, np.random.default_rng(seed + 1), rain=rain)
+    lo, hi = ac.proven_ranges(max(len(ref), len(big)) - 1, n, size, G, targets, rain)
     base = ac.brief_base(W, mean, square, ac.yearly_tilt(A, mu, q, own, targets, rng, samples=4000, rain=rain))
     pilot, table = 50 * int((~listed).sum()), {}
     for i, (k, t) in enumerate(targets.items()):
@@ -171,17 +181,18 @@ def solve_groups(title: str, pf: Portfolio, kp: int, kf: int, accuracy: float, b
             continue
         w, a, fixed, p = ac.quantum_parts(W, mean[:, i] / t[2], listed)
         x, y = ac.iqae_curve(w, a, fixed, p, REPS, seed)
+        rw, ra, rf, _ = ac.rb_iqae_parts(W, mean[:, i] / t[2], lo[: len(ref), i] / t[2], hi[: len(ref), i] / t[2], listed)
+        rx, ry = ac.iqae_curve(rw, ra, rf, p, REPS, seed)
         table[k] = dict({m: v[i] / accuracy**2 for m, v in base.items()}, **{"RB-MC": (W @ sd[:, i] / (accuracy * rough[i])) ** 2 + pilot,
-                        "IQAE split": budget_for(x, y, accuracy)})
-    cols = [*BRIEF, "RB-MC", "IQAE split"]
+                        "IQAE split": budget_for(x, y, accuracy), "RB+IQAE": budget_for(rx, ry, accuracy)})
+    cols = [*BRIEF, *QUANTUM_AND_RB]
     if table:
         print("\npredicted queries")
         print(f"  {'target':>16} " + " ".join(f"{c:>11}" for c in cols))
         for k, row in table.items():
             print(f"  {k:>16} " + " ".join(f"{row[c]:>11.2g}" for c in cols))
 
-    # pick the cheapest per target and run it; check against a larger reference
-    big = ac.reference(A, mu, G, targets, np.random.default_rng(seed + 1), rain=rain)
+    # pick the cheapest per target and run it; check against the larger reference
     check = np.array([x["weight"] for x in big]) @ np.array([x["mean"] for x in big])
     print("\nresults")
     print(f"  {'target':>16} {'best of brief':>13} {'quantum gain':>12} | {'picked':>11} {'estimate':>11} {'queries':>9} {'off by':>7}")
@@ -194,18 +205,20 @@ def solve_groups(title: str, pf: Portfolio, kp: int, kf: int, accuracy: float, b
             continue
         row = table[k]
         rival = min(BRIEF, key=lambda c: row[c])
-        pick = min(("RB-MC", "IQAE split", rival), key=lambda c: row[c])
-        if pick == "IQAE split":  # simulated; its relative RMSE is the wanted accuracy
-            est, used = run_quantum(big, t, i, int(np.ceil(row[pick])), rng)
+        quantum = min(("IQAE split", "RB+IQAE"), key=lambda c: row[c])
+        pick = min((*QUANTUM_AND_RB, rival), key=lambda c: row[c])
+        if pick in ("IQAE split", "RB+IQAE"):  # simulated; its relative RMSE is the wanted accuracy
+            ranges = (lo[:, i], hi[:, i]) if pick == "RB+IQAE" else None
+            est, used = run_quantum(big, t, i, int(np.ceil(row[pick])), rng, ranges)
             half = Z95 * accuracy * est
         else:  # RB-MC also stands in for a brief sampler: same answer, fewer samples
             est, se, used = run_smart(A, mu, G, t, i, ref, accuracy, rng, rain)
             pick, half = "RB-MC", Z95 * se
-        print(f"  {k:>16} {rival:>13} {row[rival] / row['IQAE split']:>11.1f}x | {pick:>11} {est:>11.4g} {used:>9,} {est / check[i] - 1:>+7.2%}")
+        print(f"  {k:>16} {rival:>13} {row[rival] / row[quantum]:>11.1f}x | {pick:>11} {est:>11.4g} {used:>9,} {est / check[i] - 1:>+7.2%}")
         results.append(dict(target=k, estimate=float(est), low=float(max(est - half, 0)), high=float(est + half), method=pick,
                             queries=int(used), predicted=row, brief_best=rival))
     qubits = t_count(n, size, len(A), 100, rain=rain is not None)[3]
-    print(f"  quantum gain = best of the brief's samplers / IQAE split, in queries. A real run needs about {qubits} logical qubits.")
+    print(f"  quantum gain = best of the brief's samplers / best of IQAE split and RB+IQAE, in queries. A real run needs about {qubits} logical qubits.")
     return results
 
 
