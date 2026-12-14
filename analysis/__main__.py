@@ -27,6 +27,7 @@ STEPS: list[tuple[str, Callable[[argparse.Namespace], dict]]] = [
     ("catalogue.lca", lambda a: dict(scenarios=a.scenario, seed=a.seed)),
     ("catalogue.split_background", lambda a: dict(scenarios=a.scenario, seed=a.seed)),
     ("model.model_a", lambda a: dict(seed=a.seed)),          # writes model_a_pairs.npz
+    ("model.model_a", lambda a: dict(seed=a.seed, source="classes")),  # model_a_classes.json; needs catalogue
     ("model.overlap", lambda a: dict(seed=a.seed)),
     ("model.limits", lambda a: dict(seed=a.seed)),
     ("compare.corner", lambda a: dict(seed=a.seed)),

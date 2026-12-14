@@ -25,3 +25,18 @@ def test_collect_and_missing(tmp_path):
     assert "fig5_exact_limits" not in miss and "fig9_queries_40countries" not in miss
     assert miss["fig10_runtime"] == ["cases.forty.0.seconds"]
     assert miss["fig8_queries_all"] == ["cases.adb", "cases.five"]
+
+
+def test_wb_figure_summary_on_a_tiny_catalogue():
+    import numpy as np
+
+    from analysis.catalogue import wb_stats
+
+    countries = ["KGZ", "TJK", "KAZ", "UZB"]
+    rates = np.array([0.5, 0.25, 0.25])
+    loss = np.array([[6e7, 0, 0, 6e7], [5e8, 0, 6e7, 0], [0, 6e7, 0, 0]])  # rows: KGZ+UZB, KGZ+KAZ, TJK
+    d = wb_stats.figure_summary(countries, rates, loss, 5e7)
+    assert d["nhit"] == [0.0, 0.25, 0.75, 0.0, 0.0]
+    lam = np.array([0.75, 0.25, 0.25, 0.5])
+    assert d["rho"][0][3] == np.float64(0.5 / np.sqrt(lam[0] * lam[3]))
+    assert d["fade"]["KGZ–UZB"][0][-1] == 0.0  # at 400m only the KGZ+KAZ row still hits KGZ

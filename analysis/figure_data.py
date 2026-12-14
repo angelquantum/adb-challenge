@@ -35,8 +35,12 @@ def overlap_keys(rows: list[dict]) -> dict:
 def collect(out: Path) -> dict:
     """Every key the step outputs in `out` can give."""
     data = {}
+    if (v := _read(out, "wb_stats")) is not None:
+        data["wb"] = v
     if (rows := _read(out, "overlap")) is not None:
         data.update(overlap_keys(rows))
+    if (v := _read(out, "split_background_pairs")) is not None:
+        data["pairs"] = v
     for key in ("limits", "model_a_pairs", "model_a_classes"):
         if (v := _read(out, key)) is not None:
             data[key] = v

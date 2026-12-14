@@ -1,7 +1,8 @@
 """Descriptive statistics of the World Bank event loss tables (seismic, flood).
 
 Per peril: per-country hit rates and loss quantiles, how often each set of countries is
-hit together, and pairwise co-hit statistics. Writes one CSV per table.
+hit together, and pairwise co-hit statistics. Writes one CSV per table, and wb_stats.json
+with what the dependence figure shows (figure_summary).
 
     python -m analysis --steps catalogue.wb_stats --data-dir <harness>/data
 """
@@ -9,6 +10,7 @@ hit together, and pairwise co-hit statistics. Writes one CSV per table.
 from __future__ import annotations
 
 import itertools
+import json
 from pathlib import Path
 
 import numpy as np
@@ -19,6 +21,8 @@ PERILS = ("seismic", "flood")
 # flood row is positive in all countries, so "> 0" says nothing. 50m is the lowest
 # attachment the holdout generator draws (qjlb/holdout.py), so smaller losses never pay.
 DEFAULT_THRESHOLD_USD = 5e7
+FADE_THRESHOLDS = (5e7, 7.5e7, 1e8, 1.5e8, 2e8, 3e8, 4e8)  # hit thresholds for correlation against loss size
+FADE_PAIRS = ("KGZ-UZB", "TJK-UZB", "KGZ-KAZ", "KGZ-TJK")
 
 
 def load_peril(data_dir: Path, peril: str) -> tuple[list[str], np.ndarray, np.ndarray]:
@@ -151,6 +155,31 @@ def analyse(peril: str, countries: list[str], rates: np.ndarray, loss: np.ndarra
     return out
 
 
+def hit_correlation(rates: np.ndarray, hit: np.ndarray) -> np.ndarray:
+    """rho[c, d] = lam_cd / sqrt(lam_c lam_d): correlation of the yearly hit counts (Poisson)."""
+    lam_cd = (hit * rates[:, None]).T @ hit.astype(float)
+    lam = np.diag(lam_cd)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.nan_to_num(lam_cd / np.sqrt(np.outer(lam, lam)))
+
+
+def figure_summary(countries: list[str], rates: np.ndarray, loss: np.ndarray, threshold: float) -> dict:
+    """C = countries, rho = hit correlation, nhit[k] = rate of events hitting k countries,
+    th = thresholds, fade[pair] = (correlation, co-hit rate per year) at each threshold."""
+    hit = loss >= threshold
+    nhit = np.bincount(hit.sum(axis=1), weights=rates, minlength=len(countries) + 1)
+    fade = {}
+    for pair in FADE_PAIRS:
+        c, d = (countries.index(x) for x in pair.split("-"))
+        rho, both = [], []
+        for t in FADE_THRESHOLDS:
+            h = loss >= t
+            rho.append(float(hit_correlation(rates, h)[c, d]))
+            both.append(float(rates[h[:, c] & h[:, d]].sum()))
+        fade[pair.replace("-", "\u2013")] = (rho, both)  # en dash, as the figure labels them
+    return dict(C=countries, rho=hit_correlation(rates, hit).tolist(), nhit=nhit.tolist(), th=list(FADE_THRESHOLDS), fade=fade)
+
+
 def write_csv(path: Path, rows: list[dict]) -> None:
     """Rows of dicts -> CSV; the keys of the first row are the header."""
     keys = list(rows[0])
@@ -176,12 +205,14 @@ def print_table(title: str, rows: list[dict], keys: list[str], top: int | None =
 
 
 def run(data_dir: Path, out: Path, threshold: float = DEFAULT_THRESHOLD_USD) -> None:
-    """Write <peril>_{marginals,patterns,cohit}.csv to out and print the tables."""
+    """Write <peril>_{marginals,patterns,cohit}.csv and wb_stats.json to out; print the tables."""
+    summary = {}
     for peril in PERILS:
         countries, rates, loss = load_peril(data_dir, peril)
         res = analyse(peril, countries, rates, loss, threshold)
         for part in ("marginals", "patterns", "cohit"):
             write_csv(out / f"{peril}_{part}.csv", res[part])
+        summary[peril] = figure_summary(countries, rates, loss, threshold)
 
         print(f"\n=== {peril.upper()} (threshold USD {threshold:,.0f}) ===")
         print(
@@ -204,4 +235,5 @@ def run(data_dir: Path, out: Path, threshold: float = DEFAULT_THRESHOLD_USD) -> 
             res["cohit"],
             ["pair", "cohit_rate_per_yr", "p_d_given_c", "count_corr", "rows_both", "spearman_both_hit"],
         )
-    print(f"\nCSV tables written to {out}/")
+    (out / "wb_stats.json").write_text(json.dumps(summary))
+    print(f"\nCSV tables and wb_stats.json written to {out}/")

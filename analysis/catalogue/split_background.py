@@ -8,7 +8,8 @@ distribution; only the chance joint hits m0 * h0[c] * h0[d] disappear. The other
 untouched, nothing is refitted. Seismic only: flood rows are years, where several countries
 per row is normal.
 
-Needs lca's lca_seismic_K*.npz in the same out folder; writes calibrated_seismic.npz for model_a.
+Needs lca's lca_seismic_K*.npz in the same out folder; writes calibrated_seismic.npz for model_a
+and split_background_pairs.json (joint hits per pair before / after, for the calibration figure).
     python -m analysis --steps catalogue.split_background --data-dir <harness>/data [--scenario <file> ...]
 """
 
@@ -200,5 +201,8 @@ def run(
     print("  before split      " + " ".join(f"{v:>8.4f}" for v in lam))
     print("  after split       " + " ".join(f"{v:>8.4f}" for v in lam_s))
     (out / "split_background.json").write_text(json.dumps(summary, indent=2))
-    print(f"\nwrote {out}/calibrated_seismic.npz and split_background.json")
+    pairs = dict(K=K_saved, names=names, data=obs.tolist(), before=before.tolist(), after=after.tolist(),
+                 z0=zb.tolist(), z1=za.tolist())  # joint-hit rows per pair and z = (model - data) / sqrt(model)
+    (out / "split_background_pairs.json").write_text(json.dumps(pairs, indent=2))
+    print(f"\nwrote {out}/calibrated_seismic.npz, split_background.json and split_background_pairs.json")
     return summary
