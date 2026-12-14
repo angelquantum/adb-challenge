@@ -425,6 +425,8 @@ def forty_countries(
                       float(W @ sd[:, i] / truth[i]), pilot, reps, 100 * i)
         row["rb_seconds"] = rb_seconds(A, mu, G, tg, ref, i, truth[i], 0.05, rng, rain)
         row["seconds"] = seconds_to(row, per_path, n, size, K, rain is not None)
+        share = None if tg[1] is None or tg[0] not in ("tail", "stop") else tg[1] / (n * Q)  # T as a share of all sub-limits
+        row["strata"] = dict(S=[x["S"] for x in ref], W=W, a=mean[:, i], T=share)  # P(S) and E[target | S]
         rows.append(row)
     show("40 countries in groups of 5" + ("" if rain is None else ", earthquake + rain"), rows)
     print(f"  chance that all {n} are exhausted: {W @ np.array([_all_full(A, mu, G, x['S'], rng, rain) for x in ref]):.0e}")

@@ -53,3 +53,53 @@ def test_seconds_to_and_adb_rows(tmp_path):
     assert s["split"] == 2e3 * t_count(40, 5, 40, 10, rain=True)[0] / ac.T_RATE and s["split100"] == s["split"] / 100
     (tmp_path / "queries_adb_cases.json").write_text(json.dumps({"adb-base": [{"kind": "loss"}]}))
     assert figure_data.collect(tmp_path)["cases"]["adb"] == [{"kind": "loss"}]
+
+
+def fake_row(kind, value, seed=0, T=None, level=0):
+    """A row shaped like all_cases.analyse output (plus forty's extras), synthetic numbers."""
+    q = {rel: {"Monte Carlo": 1e6, "Sobol": 1e5, "stratified": 5e5, "importance": 2e5, "IQAE one": 4e4,
+               "IQAE split": 1e4 * (1 + level), "RB-MC": 2e4} for rel in ("0.05", "0.01", "0.001")}
+    return dict(kind=kind, target=f"{kind}{level}", x=None if T is None else T * 160, value=value, seed=seed, queries=q,
+                base={"Monte Carlo": 1e3, "stratified": 5e2, "importance": 2e2}, sobol=[[1e3, 1e4], [0.1, 0.05]],
+                one=[[1e3, 1e5], [0.5, 0.005]], split=[[1e3, 1e5], [0.3, 0.003]], sd=0.5, pilot=500,
+                kmax={"0.05": [400, 40], "0.01": [2000, 200]},
+                strata=dict(S=list(range(12)), W=[0.5 ** s for s in range(12)], a=[min(1.0, 1e-6 * 4.0 ** s) for s in range(12)], T=T))
+
+
+def test_shock_split_and_regime_draw(tmp_path):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    levels = [(0.3, 20, 10), (0.4, 25, 13), (0.5, 30, 17)]
+    forty = [fake_row("loss", 2e8)] + [r for lv, (T, _, _) in enumerate(levels) for r in
+             (fake_row("pay", 1e-3, level=lv), fake_row("tail", 1e-3 / 10**lv, T=T, level=lv),
+              fake_row("stop", 1e4, T=T, level=lv), fake_row("full", 1e-5, level=lv))]
+    small = [fake_row(k, 0.01) for k in ("loss", "pay", "tail", "stop", "full")]
+    robust = [fake_row(k, 1e-3, seed=s) for s in range(2) for k in ("pay", "tail", "stop") for _ in range(7)]
+    robust += [fake_row("full", 1e-5, seed=s) for s in range(2) for _ in range(8)]
+    files = {"all_cases_forty": forty, "all_cases_five": small, "queries_adb_cases": {"adb-base": small},
+             "all_cases_robust": robust, "limits_border": dict(rate=0.08, ca=9.0, border5=[[10, 4.0], [60, 0.5]], border3=[[10, 9.0], [60, 1.0]])}
+    for name, v in files.items():
+        (tmp_path / f"{name}.json").write_text(json.dumps(v))
+    data = figure_data.collect(tmp_path)
+    assert set(data["hard"]) == {"0.3|loss > T", "0.4|loss > T", "0.5|loss > T"}
+    assert len(data["regime"]["cross"]["full"]["med"]) == 8 and len(data["regime"]["gain"]) == 5
+    assert data["regime"]["best"][0][1] == ["Q", "Q"]  # RB-MC 2e4 queries vs IQAE split 1e4: ratio 2
+    for draw in (figures.fig_split, figures.fig_regime):
+        figures.style()
+        draw(data)
+
+
+def test_border_bisection_on_a_toy_solver():
+    from analysis.model import limits
+
+    def mu_G(n, f):  # stands in for family(): the toy "solver" finishes while n * f <= 40
+        return n * f, None
+
+    saved = limits._finishes
+    limits._finishes = lambda A, mu, G, budget: mu <= 40
+    try:
+        b = limits.border(lambda n: None, mu_G, [10, 20], 1.0, f_lo=0.5, f_hi=16.0, steps=12)
+    finally:
+        limits._finishes = saved
+    assert abs(b[0][1] - 4.0) < 0.01 and abs(b[1][1] - 2.0) < 0.01

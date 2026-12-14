@@ -111,7 +111,8 @@ class Circuit:
 # ---------------------------------------------------------------- run
 def run(data_dir: Path, out: Path, kmax: int = 30, rel: float = 0.02, runs: int = 100) -> None:
     """Check each S circuit against theory, then compare queries of stratified IQAE (on the
-    circuits), IQAE today and plain MC for a 95% interval of +- rel. Writes no files."""
+    circuits), IQAE today and plain MC for a 95% interval of +- rel. Writes circuit_strata.json
+    (flag probability per k of each S circuit, and the query comparison)."""
     terms = json.loads((data_dir / "adb_terms.json").read_text())
     r = contract_rates(terms, ["average"])[0]
     _, mu, _, _, G = family(N, 2, 0.5, r, TERM_YEARS)
@@ -124,12 +125,13 @@ def run(data_dir: Path, out: Path, kmax: int = 30, rel: float = 0.02, runs: int 
     print(f"\ncheck: circuit against theory, up to {kmax} Grover steps")
     print(f"{'shocks':>7} {'P(S)':>9} {'a_S':>9} {'qubits':>7} {'largest gap':>12}")
     print(f"{0:>7} {W[0]:>9.2e} {a[0]:>9.2e} {'-':>7} {'formula':>12}")
-    tables = []
+    tables, circuits = [], {}
     for S in range(1, S_MAX + 1):
         circ = Circuit(S, half)
         probs = circ.flag_probs(kmax)
         gap = np.abs(probs - ideal(a[S])(np.arange(kmax + 1))).max()
         tables.append(probs)
+        circuits[f"S{S}"] = dict(a=float(a[S]), W=float(W[S]), prob=[float(x) for x in probs], qubits=len(circ.wires), gap=float(gap))
         print(f"{S:>7} {W[S]:>9.2e} {a[S]:>9.2e} {len(circ.wires):>7} {gap:>12.1e}  {'pass' if gap < 1e-9 else 'FAIL'}", flush=True)
 
     print(f"\nend to end: average queries for a 95% interval of +-{rel:.0%}, {runs} runs each")
@@ -138,5 +140,9 @@ def run(data_dir: Path, out: Path, kmax: int = 30, rel: float = 0.02, runs: int 
     today = queries_for([1.0], [ideal(p)], 0.0, p, rel, 0, runs)
     for name, (calls, k, inside) in (("split by shocks (circuits)", split), ("IQAE today (ideal)", today)):
         print(f"  {name:>26}: {calls:>8,.0f} queries, deepest power {k:>4}, {inside:.0%} of runs inside")
-    print(f"  {'plain MC':>26}: {1.96**2 * (1 - p) / (p * rel**2):>8,.0f} paths")
+    mc = 1.96**2 * (1 - p) / (p * rel**2)
+    print(f"  {'plain MC':>26}: {mc:>8,.0f} paths")
+    out.mkdir(parents=True, exist_ok=True)
+    end = {name: dict(queries=float(c), kmax=int(k), inside=float(i)) for name, (c, k, i) in (("split", split), ("one", today))}
+    (out / "circuit_strata.json").write_text(json.dumps(dict(p=float(p), rel=rel, circuits=circuits, end_to_end=end, plain_mc=mc)))
 

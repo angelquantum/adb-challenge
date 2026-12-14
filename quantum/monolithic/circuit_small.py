@@ -100,9 +100,10 @@ def grover(args: tuple) -> None:
 
 
 # ---------------------------------------------------------------- run
-def run(data_dir: Path, out: Path, f: float = 1.0, kmax: int = 12) -> float:
-    """Check the circuit against brute force and Grover theory up to kmax steps and count its
-    CNOTs. f = payment frequency (1 = ADB). Writes no files; returns the largest gap."""
+def run(data_dir: Path, out: Path, f: float = 1.0, kmax: int = 30) -> float:
+    """Check the circuit against brute force and Grover theory at every k <= kmax and count
+    its CNOTs. f = payment frequency (1 = ADB). Writes circuit_small.json (flag probability
+    per k, for the circuit figure); returns the largest gap."""
     terms = json.loads((data_dir / "adb_terms.json").read_text())
     r = contract_rates(terms, ["average"])[0] * f
     ps, any_, full, half = small_model(r)
@@ -124,12 +125,14 @@ def run(data_dir: Path, out: Path, f: float = 1.0, kmax: int = 12) -> float:
 
     print(f"P(loss > 75%), 3 countries, f = {f:g}: brute force {p:.6e}")
     print(f"{'k':>3} {'circuit':>13} {'sin^2((2k+1)th)':>16} {'gap':>9}")
-    worst = 0.0
+    prob = [float(flag_prob(k)[1]) for k in range(kmax + 1)]
+    gaps = np.abs(np.array(prob) - np.sin((2 * np.arange(kmax + 1) + 1) * theta) ** 2)
     for k in sorted({0, 1, 2, 4, 8, kmax}):
-        got, want = float(flag_prob(k)[1]), np.sin((2 * k + 1) * theta) ** 2
-        worst = max(worst, abs(got - want))
-        print(f"{k:>3} {got:>13.6e} {want:>16.6e} {got - want:>9.1e}")
-    print(f"check: largest gap {worst:.1e}  ->  {'pass' if worst < 1e-9 else 'FAIL'}")
+        print(f"{k:>3} {prob[k]:>13.6e} {np.sin((2 * k + 1) * theta) ** 2:>16.6e} {gaps[k]:>9.1e}")
+    worst = float(gaps.max())
+    print(f"check: largest gap over k = 0..{kmax} {worst:.1e}  ->  {'pass' if worst < 1e-9 else 'FAIL'}")
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "circuit_small.json").write_text(json.dumps(dict(a=p, prob=prob, qubits=len(WIRES), gap=worst)))
 
     for name, k in (("A", 0), ("Q", 1)):
         ops = qml.tape.make_qscript(circuit)(k)

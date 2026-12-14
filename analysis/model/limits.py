@@ -180,13 +180,72 @@ def mc_time(
 
 
 # ---------------------------------------------------------------- run
+def border(
+    A_of, mu_G_of, ns: list[int], budget: float, f_lo: float = 0.05, f_hi: float = 30.0, steps: int = 6,
+) -> list[tuple[int, float]]:
+    """For each n: the largest payment frequency f at which the exact solver finishes, by
+    bisection on log f (steps tries per n). The border falls with n, so each n starts below
+    the last. A_of(n) gives the groups, mu_G_of(n, f) gives (mu, G)."""
+    out, hi = [], f_hi
+    for n in ns:
+        lo, top, A = np.log(f_lo), np.log(hi), A_of(n)
+        ok = lambda f: _finishes(A, *mu_G_of(n, f), budget)
+        if ok(hi):
+            out.append((n, hi))
+            continue
+        if not ok(f_lo):
+            out.append((n, 0.0))
+            hi = f_lo
+            continue
+        for _ in range(steps):
+            mid = 0.5 * (lo + top)
+            lo, top = (mid, top) if ok(np.exp(mid)) else (lo, mid)
+        out.append((n, float(np.exp(lo))))
+        hi = float(np.exp(top))
+        print(f"  n = {n}: exact finishes up to f = {np.exp(lo):.3g}", flush=True)
+    return out
+
+
+def _finishes(A: np.ndarray, mu: float, G: np.ndarray, budget: float) -> bool:
+    """Does the exact solver finish within the budget?"""
+    try:
+        merged_exact(A, mu, G, budget)
+        return True
+    except TooHard:
+        return False
+
+
+def run_border(
+    data_dir: Path, out: Path, ns: list[int] = (5, 10, 15, 20, 30, 40, 50, 60), ws: list[int] = (5, 3),
+    share: float = 0.5, budget: float = 60.0, seed: int = 0,
+) -> dict:
+    """Where exact breaks, as a function of portfolio size, for irregular groups of w; write
+    limits_border.json (method-map figure). Slow: up to `budget` seconds per try."""
+    out.mkdir(parents=True, exist_ok=True)
+    terms = json.loads((data_dir / "adb_terms.json").read_text())
+    base = contract_rates(terms, ["average"])[0]
+    countries = np.load(data_dir / "seismic.npz")["countries"].tolist()
+    ca = contract_rates(terms, countries).sum(axis=1)  # the five countries' paying rates per year
+    result = dict(rate=float(base.sum()), ca=float(100 * np.mean(-np.expm1(-ca))))
+    for w in ws:
+        print(f"border, irregular groups of {w}, s = {share}, {budget:g} s per try", flush=True)
+        mu_G = lambda n, f, w=w: (lambda fam: (fam[1], fam[4]))(family(n, w, share, base * f, TERM_YEARS))
+        result[f"border{w}"] = border(lambda n, w=w: groups("mixed", n, w, seed), mu_G, [n for n in ns if n > w], budget)
+    (out / "limits_border.json").write_text(json.dumps(result, indent=2))
+    print(f"wrote {out}/limits_border.json")
+    return result
+
+
 def run(
     data_dir: Path, out: Path, ns: list[int] = (20, 40), ws: list[int] = (2, 3, 5, 10),
     fs: list[float] = (1, 3, 10), share: float = 0.5, budget: float = 60.0, paths: int = 200_000,
-    seed: int = 0, with_rain: bool = True,
-) -> list[dict]:
+    seed: int = 0, with_rain: bool = True, part: str = "map",
+) -> list[dict] | dict:
     """Map exact and MC cost over layout x n x f x w; write limits.json. Rain: the brief's
-    model for every country (added exactly to the earthquake solver's loss distribution)."""
+    model for every country (added exactly to the earthquake solver's loss distribution).
+    part="border": run_border instead (where exact breaks against portfolio size; slow)."""
+    if part == "border":
+        return run_border(data_dir, out, budget=budget, seed=seed)
     out.mkdir(parents=True, exist_ok=True)
     years, names = TERM_YEARS, target_names()
     terms = json.loads((data_dir / "adb_terms.json").read_text())

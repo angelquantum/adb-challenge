@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import numpy as np
+
 
 def _read(out: Path, name: str):
     """A step's JSON output, or None if that step has not run."""
@@ -32,6 +34,58 @@ def overlap_keys(rows: list[dict]) -> dict:
     return dict(overlap=work, overlap_exact=risk)
 
 
+def shock_split_keys(forty: list[dict]) -> dict:
+    """all_cases forty rows -> hard["<T>|loss > T"] = P(S), P(L > T | S) and p for each loss
+    threshold, and strat_iqae = deepest circuit of one circuit and of the split, per threshold
+    and accuracy."""
+    hard, depth = {}, []
+    for r in (r for r in forty if r["kind"] == "tail" and "strata" in r):
+        T = r["strata"]["T"]
+        hard[f"{T:g}|loss > T"] = dict(r["strata"], p=r["value"])
+        depth += [dict(T=T, p=r["value"], rel=float(rel), iqae_kmax=k[0], strat_kmax=k[1]) for rel, k in r.get("kmax", {}).items()]
+    return dict(hard=hard, strat_iqae=depth)
+
+
+BRIEF = ("Monte Carlo", "Sobol", "stratified", "importance")
+CROSS_RELS = np.geomspace(0.05, 2e-4, 60)  # wanted relative errors scanned for the RB-MC / IQAE crossover
+
+
+def crossover(r: dict) -> float:
+    """Largest relative error at which IQAE split needs no more queries than RB-MC (0 if never)."""
+    from analysis.compare.queries_adb import budget_for
+
+    x, y = map(np.array, r["split"])
+    wins = [rel for rel in CROSS_RELS if budget_for(x, y, rel) <= (r["sd"] / rel) ** 2 + r["pilot"]]
+    return float(max(wins, default=0.0))
+
+
+def regime_keys(border: dict, cases: dict, robust: list[dict]) -> dict:
+    """The method map: exact border (limits_border.json), per question and rarity the median
+    RB-MC / IQAE crossover over layouts (cross), the better of RB-MC and IQAE split at 1% and
+    0.1% at 40 countries (best), and best brief sampler / IQAE at 1% per use case (gain)."""
+    from analysis.figures import by_kind
+
+    cross = {}
+    for kind in ("pay", "tail", "stop", "full"):
+        per_seed = {}
+        for r in (r for r in robust if r["kind"] == kind):
+            per_seed.setdefault(r["seed"], []).append(crossover(r))
+        cross[kind] = dict(med=np.median(np.array(list(per_seed.values())), axis=0).tolist())
+
+    def pick(q: dict) -> str:
+        """RB, Q or tie (within a factor 1.3) at one accuracy."""
+        ratio = q["RB-MC"] / q["IQAE split"] if q["RB-MC"] is not None else 0.0
+        return "Q" if ratio >= 1.3 else "RB" if ratio <= 1 / 1.3 else "tie"
+
+    def gain(r: dict) -> float:
+        q = r["queries"]["0.01"]
+        return float(np.nanmin([q[m] for m in BRIEF]) / min(q["IQAE one"], q["IQAE split"]))
+
+    uses = [by_kind(cases["adb"]), by_kind(cases["five"])] + [by_kind(cases["forty"], lv) for lv in range(3)]
+    best = [[[pick(r["queries"][rel]) for rel in ("0.01", "0.001")] for r in rows] for rows in uses[2:]]
+    return dict(regime=dict(border, cross=cross, best=best, gain=[[gain(r) for r in rows] for rows in uses]))
+
+
 def collect(out: Path) -> dict:
     """Every key the step outputs in `out` can give."""
     data = {}
@@ -39,6 +93,9 @@ def collect(out: Path) -> dict:
         data["wb"] = v
     if (rows := _read(out, "overlap")) is not None:
         data.update(overlap_keys(rows))
+    one, strata = _read(out, "circuit_small"), _read(out, "circuit_strata")
+    if one is not None and strata is not None:
+        data["grover"] = dict(one=one, **strata["circuits"])
     if (v := _read(out, "split_background_pairs")) is not None:
         data["pairs"] = v
     for key in ("limits", "model_a_pairs", "model_a_classes"):
@@ -49,8 +106,13 @@ def collect(out: Path) -> dict:
         cases["adb"] = v.get("adb-base", next(iter(v.values())))  # the base scenario, else the first
     if cases:
         data["cases"] = cases
+    if "forty" in cases:
+        data.update({k: v for k, v in shock_split_keys(cases["forty"]).items() if v})  # older runs have no strata
     if (v := _read(out, "all_cases_robust")) is not None:
         data["robust7"] = v
+    border, robust = _read(out, "limits_border"), data.get("robust7")
+    if border is not None and robust is not None and {"adb", "five", "forty"} <= set(cases):
+        data.update(regime_keys(border, cases, robust))
     return data
 
 
