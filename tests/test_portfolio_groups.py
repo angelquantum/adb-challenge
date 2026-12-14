@@ -5,6 +5,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from quantum import portfolio
 from quantum.portfolio import adb_portfolio, brute_force, exact_targets, shock_model
 
 
@@ -58,3 +59,14 @@ def test_rates_are_checked():
     pf = adb_portfolio(2)
     with pytest.raises(ValueError):
         shock_model(with_groups(pf, [((0, 1), 1.0)]))  # more than Lambda_i
+
+
+@pytest.mark.parametrize("groups", [None, [((0, 1), 0.004), ((1, 2), 0.003)]])
+def test_actual_values_fallback_equals_grid(monkeypatch, groups):
+    """Limits with no useful common unit use the actual loss values; same targets as the grid."""
+    pf = replace(adb_portfolio(3), groups=groups)
+    grid = exact_targets(pf)
+    monkeypatch.setattr(portfolio, "MAX_GRID", 0)
+    sparse = exact_targets(pf)
+    for k, v in grid.items():
+        assert sparse[k] == pytest.approx(v, rel=1e-12, abs=1e-15), k

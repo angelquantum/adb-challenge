@@ -27,6 +27,7 @@ K_CAP = 4  # K >= 4 regional quakes exhaust every earthquake sub-limit
 N_SHOCK = 10  # shock states z = 2K + J
 N_OUTCOME = 10  # country outcomes x = 2q + r
 X_EXHAUSTED = 9  # q = 4, r = 1: the country's full principal is lost
+MAX_GRID = 2_000_000  # loss grid cells; beyond this the exact solver uses the actual loss values
 
 TARGETS = ("expected_loss", "all_pay", "exceedance", "stop_loss", "all_exhausted")
 LABELS = {
@@ -211,11 +212,14 @@ def loss_unit(pf: Portfolio) -> float:
 
 
 def loss_distribution(pf: Portfolio) -> tuple[np.ndarray, np.ndarray]:
-    """Exact portfolio loss law: (loss values in USD, probabilities), cost O(10 n^2)."""
+    """Exact portfolio loss law: (loss values in USD, probabilities), cost O(10 n^2) on a grid
+    of the common loss unit; on the actual loss values when that grid would be too large."""
     pz, cond = shock_model(pf)
     u = loss_unit(pf)
     units = np.rint(outcome_losses(pf) / u).astype(int)
     size = int(units[:, X_EXHAUSTED].sum()) + 1
+    if size > MAX_GRID:  # limits share no useful unit
+        return _sparse_loss_distribution(pf, pz, cond)
     pmf = np.zeros(size)
     for z in np.flatnonzero(pz > 0):
         cur = np.ones(1)
@@ -225,6 +229,20 @@ def loss_distribution(pf: Portfolio) -> tuple[np.ndarray, np.ndarray]:
             cur = np.convolve(cur, ci)
         pmf[: len(cur)] += pz[z] * cur
     return np.arange(size) * u, pmf
+
+
+def _sparse_loss_distribution(pf: Portfolio, pz: np.ndarray, cond: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """loss_distribution by convolution over the loss values that occur (no grid)."""
+    loss, vals_all, probs_all = outcome_losses(pf), [], []
+    for z in np.flatnonzero(pz > 0):
+        vals, prob = np.zeros(1), np.ones(1)
+        for i in range(pf.n):
+            vals, inv = np.unique((vals[:, None] + loss[i][None, :]).ravel(), return_inverse=True)
+            prob = np.bincount(inv.ravel(), weights=np.outer(prob, cond[i, z]).ravel())
+        vals_all.append(vals)
+        probs_all.append(pz[z] * prob)
+    vals, inv = np.unique(np.concatenate(vals_all), return_inverse=True)
+    return vals, np.bincount(inv.ravel(), weights=np.concatenate(probs_all))
 
 
 def exact_targets(pf: Portfolio) -> dict[str, float]:

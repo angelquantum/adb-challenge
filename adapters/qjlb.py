@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from quantum.portfolio import X_EXHAUSTED, Country, Portfolio, shock_model
+from quantum.portfolio import Country, Portfolio, shock_model
 
 
 @dataclass(frozen=True)
@@ -37,24 +37,6 @@ def portfolio_from_qjlb(model) -> HarnessPortfolio:
         eq_rates=tuple(map(tuple, model.earthquake_rates)),
         eq_common=float(model.earthquake_common_rate),
     )
-
-
-def exact_targets(pf: Portfolio) -> np.ndarray:
-    """Exact five targets by sparse convolution over actual loss values (no loss grid)."""
-    pz, cond = shock_model(pf)
-    q, r = np.arange(10) // 2, np.arange(10) % 2
-    loss = np.array([c.eq_limit * q / 4 + c.rain_limit * r for c in pf.countries])
-    T, out = pf.threshold, np.zeros(5)
-    for z in np.flatnonzero(pz > 0):
-        vals, prob = np.zeros(1), np.ones(1)
-        for i in range(pf.n):
-            vals, inv = np.unique((vals[:, None] + loss[i][None, :]).ravel(), return_inverse=True)
-            prob = np.bincount(inv, weights=np.outer(prob, cond[i, z]).ravel())
-        pay = np.prod([1 - cond[i, z, 0] for i in range(pf.n)])
-        exh = np.prod([cond[i, z, X_EXHAUSTED] for i in range(pf.n)])
-        out += pz[z] * np.array([prob @ vals, pay, prob[vals > T].sum(),
-                                 prob @ np.maximum(vals - T, 0), exh])
-    return out
 
 
 def to_result(names, est, lo, hi, resources, evidence=None) -> dict:
