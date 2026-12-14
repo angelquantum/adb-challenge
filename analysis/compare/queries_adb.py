@@ -14,12 +14,15 @@ from __future__ import annotations
 import itertools
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
-from qjlb.bond import BOND_METHODS, BondModel
 from scipy.stats import poisson
 
 from analysis.model.model_a import Q, cap_conv, powers, stream_pmf
+
+if TYPE_CHECKING:  # qjlb is imported only where it is used, so other steps run without it
+    from qjlb.bond import BondModel
 from quantum.stratified.iqae import SHOTS, Iqae, ideal
 
 SHORT = ["expected loss", "both pay", "loss > T", "stop-loss", "both exhausted"]
@@ -62,6 +65,8 @@ def baseline_budget(
 ) -> dict[str, np.ndarray]:
     """Queries [rel, target] per sampler. Unbiased samplers: from the variance of one large
     run (error ~ 1/sqrt(budget)). Sobol is not 1/sqrt: measured at growing budgets instead."""
+    from qjlb.bond import BOND_METHODS
+
     out = {}
     for m in BASELINES:
         if m != "qmc":
@@ -143,6 +148,8 @@ def quantum_budget(
 # ---------------------------------------------------------------- run
 def run_scenario(path: Path, rels: list[float], reps: int, seed: int) -> list[dict]:
     """All methods on one ADB scenario file; prints one table per accuracy."""
+    from qjlb.bond import BOND_METHODS, BondModel
+
     model = BondModel.load(path)
     exact = np.array([v["estimate"] for v in BOND_METHODS["exact"](model)["estimates"].values()])
     w, vals = split_cases(model)
