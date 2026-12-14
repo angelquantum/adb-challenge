@@ -86,7 +86,7 @@ def test_shock_split_and_regime_draw(tmp_path):
     data = figure_data.collect(tmp_path)
     assert set(data["hard"]) == {"0.3|loss > T", "0.4|loss > T", "0.5|loss > T"}
     assert len(data["regime"]["cross"]["full"]["med"]) == 8 and len(data["regime"]["gain"]) == 5
-    assert data["regime"]["best"][0][1] == ["Q", "Q"]  # RB-MC 2e4 queries vs IQAE split 1e4: ratio 2
+    assert data["regime"]["best"][0][1] == ["RQ", "RQ"]  # RB-MC 2e4 queries vs RB+IQAE 3e3 (split 1e4)
     assert "fig14_complexity" not in figures.missing(data)
     for draw in (figures.fig_split, figures.fig_regime, figures.fig_complexity):
         figures.style()

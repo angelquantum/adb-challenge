@@ -23,7 +23,7 @@ from matplotlib.ticker import FixedLocator, FuncFormatter, LogLocator, NullForma
 WIDTH = 6.5
 
 # one colour per method, the same in every figure
-SPLIT, MONO, RB = "#1B4FA0", "#6FA8DC", "#E2711D"
+SPLIT, MONO, RB, RBQ = "#1B4FA0", "#6FA8DC", "#E2711D", "#009E73"
 DARK, MID, LIGHT = "#333333", "#808080", "#B5B5B5"
 METHOD = {  # name: colour, line style, width
     "Monte Carlo": (LIGHT, "-", 1.2),
@@ -33,6 +33,7 @@ METHOD = {  # name: colour, line style, width
     "Rao–Blackwell MC": (RB, "-", 1.5),
     "IQAE, one circuit": (MONO, "-", 1.5),
     "IQAE, split by shocks": (SPLIT, "-", 2.2),
+    "Rao–Blackwell + IQAE": (RBQ, "-", 2.2),
 }
 
 
@@ -367,7 +368,7 @@ def method_legend(where, names: list[str], **kw):
     return where.legend(handles=hs, handlelength=2.6, **kw)
 
 
-ALL_METHODS = ["Monte Carlo", "Sobol", "stratified", "importance", "IQAE, one circuit", "IQAE, split by shocks", "Rao–Blackwell MC"]
+ALL_METHODS = ["Monte Carlo", "Sobol", "stratified", "importance", "IQAE, one circuit", "IQAE, split by shocks", "Rao–Blackwell MC", "Rao–Blackwell + IQAE"]
 QUESTIONS = ["Expected loss", "Joint payment", "Loss > T", "Stop-loss", "Joint exhaustion"]
 
 
@@ -390,7 +391,9 @@ def error_panel(ax, r: dict) -> None:
     if r["sd"] is not None:
         x = np.logspace(np.log10(r["pilot"] * 1.05), 7, 120)
         method_line(ax, "Rao–Blackwell MC", x, np.maximum(r["sd"], 1e-9) / np.sqrt(x - r["pilot"]))
-    for k, nm in (("one", "IQAE, one circuit"), ("split", "IQAE, split by shocks")):
+    for k, nm in (("one", "IQAE, one circuit"), ("split", "IQAE, split by shocks"), ("rb_iqae", "Rao–Blackwell + IQAE")):
+        if k not in r:  # RB+IQAE: 40 countries only (2 and 5 are exact)
+            continue
         x, y = map(np.array, r[k])
         first = np.argmax(np.diff(np.r_[x, np.inf]) > 0)
         method_line(ax, nm, x[first:], np.maximum.accumulate(y[::-1])[::-1][first:])
@@ -477,7 +480,9 @@ def fig_runtime(D: dict) -> plt.Figure:
     rows = D["cases"]["forty"]
     fig, axes = four_panels(4.0)
     ser = [("Monte Carlo", "mc", MID, "-", 1.5), ("IQAE, one circuit", "one", MONO, "-", 1.8), ("IQAE, split by shocks", "split", SPLIT, "-", 2.2),
-           ("IQAE split, 100 times faster hardware", "split100", SPLIT, "--", 1.6), ("Rao–Blackwell MC", "rb", RB, "-", 1.8)]
+           ("IQAE split, 100 times faster hardware", "split100", SPLIT, "--", 1.6), ("Rao–Blackwell MC", "rb", RB, "-", 1.8),
+           ("Rao–Blackwell + IQAE", "rb_iqae", RBQ, "-", 2.2)]
+    ser = [s for s in ser if s[1] in rows[0]["seconds"]]  # older runs have no rb_iqae
     for ax, (kind, _) in zip(axes.flat, KINDS):
         rs = [r for r in rows if r["kind"] == kind]
         x = [rarity_of(r, rows) for r in rs]
@@ -500,7 +505,7 @@ EXACT_BG, RB_BG, Q_BG = "#E9ECEF", "#FBE4D3", "#D7E4F4"
 
 
 def fig_regime(D: dict) -> plt.Figure:
-    """Fig 11: which method where (exact, RB-MC, IQAE split)."""
+    """Fig 11: which method where (exact, RB-MC, IQAE split, RB+IQAE)."""
     R = D["regime"]
     fig = plt.figure(figsize=(WIDTH, 4.6))
 
@@ -546,17 +551,19 @@ def fig_regime(D: dict) -> plt.Figure:
                 ax.plot([edge, edge], [y, y + h], color="black", lw=2, solid_capstyle="butt")
         ax.axhline(i + 1, color="black", lw=0.5)
     ax.axvline(1, color=DARK, lw=0.7, ls=(0, (1, 1.5)))
-    ax.text(2.5, 1.5, "RB-MC", fontsize=8, ha="center", va="center", color="#A34A08", fontweight="bold")
-    ax.text(2.5, 2.5, "RB-MC", fontsize=8, ha="center", va="center", color="#A34A08", fontweight="bold")
-    ax.text(0.3, 3.5, "Rao–Blackwell MC (RB-MC)", fontsize=8, ha="center", va="center", color="#A34A08", fontweight="bold")
-    ax.text(0.15, 0.5, "IQAE, split by shocks", fontsize=8, ha="center", va="center", color=SPLIT, fontweight="bold")
-    ax.text(0.05, 1.5, "IQAE split", fontsize=8, ha="center", va="center", color=SPLIT, fontweight="bold")
+    for i, (k, _) in enumerate(KINDS):  # label each side where it has room (log x, 5% .. 0.02%)
+        edge = max(100 * np.median([R["cross"][k]["med"][g] for g in level[k]]), 0.02)
+        if np.log10(5 / edge) > 0.55:
+            ax.text(np.sqrt(5 * edge), i + 0.5, "RB-MC", fontsize=8, ha="center", va="center", color="#A34A08", fontweight="bold")
+        if np.log10(edge / 0.02) > 0.75:
+            ax.text(np.sqrt(0.02 * edge), i + 0.5, "quantum", fontsize=8, ha="center", va="center", color=SPLIT, fontweight="bold")
     ax.set_yticks(np.arange(4) + 0.5, [nm.replace(" ", "\n", 1) if nm.startswith("Joint") else nm for _, nm in KINDS])
     ax.xaxis.set_major_locator(FixedLocator([5, 1, 0.1, 0.02]))
     ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}%"))
     ax.xaxis.set_minor_locator(NullLocator())
     ax.set(xlabel="Wanted relative error")
-    ax.set_title("(b) If exact breaks: fewest queries")
+    ax.set_title("(b) If exact breaks: fewest queries", fontsize=9)
+    ax.text(0.5, -0.3, "quantum: the better of IQAE split and RB+IQAE", transform=ax.transAxes, fontsize=7, ha="center", va="top", color=DARK)
 
     # (c) table of use cases
     ax = fig.add_axes([0.235, 0.005, 0.76, 0.345])
@@ -571,7 +578,7 @@ def fig_regime(D: dict) -> plt.Figure:
                 ax.text(j + 0.5, i + 0.5, "exact", fontsize=8, ha="center", va="center", color="#222222")
             else:
                 for h, c in enumerate(R["best"][i - 2][j]):
-                    fc, tc = {"RB": (RB_BG, "#8A3D05"), "Q": (SPLIT, "white"), "tie": ("#FFFFFF", "#222222")}[c]
+                    fc, tc = {"RB": (RB_BG, "#8A3D05"), "Q": (SPLIT, "white"), "RQ": (RBQ, "white"), "tie": ("#FFFFFF", "#222222")}[c]
                     ax.add_patch(Rectangle((j + h / 2, i), 0.5, 1, fc=fc, ec="white", lw=1.0))
                     ax.text(j + 0.25 + h / 2, i + 0.5, {"tie": "="}.get(c, c), fontsize=8, ha="center", va="center", color=tc)
             v = R["gain"][i][j]
@@ -589,15 +596,16 @@ def fig_regime(D: dict) -> plt.Figure:
         for j, t in enumerate(("Expected\nloss", "Joint\npayment", "Loss\n> T", "Stop-\nloss", "Joint exh.")):
             ax.text(x0 + j + 0.5, -0.12, t.replace("Joint exh.", "Joint\nexhaust."), fontsize=8, ha="center", va="bottom", linespacing=1.0)
     ax.text(2.5, -1.35, "Best of all methods (left 1%, right 0.1%)", fontsize=9, ha="center", va="bottom")
+    ax.text(2.5, 5.15, "RB: Rao–Blackwell MC   Q: IQAE split   RQ: Rao–Blackwell + IQAE", fontsize=7, ha="center", va="top", color=DARK)
     ax.text(7.8, -1.35, "Quantum gain over the brief, 1%", fontsize=9, ha="center", va="bottom")
     fig.text(0.008, 0.442, "(c) Use cases", fontsize=9, va="bottom")
     return fig
 
 
 # ---------------------------------------------------- Figure 12: scaling with rarity
-def queries_at(r: dict, rel: float) -> float:
-    """Queries of the split at a relative error, from its measured error curve."""
-    x, y = np.array(r["split"][0]), np.maximum.accumulate(np.array(r["split"][1])[::-1])[::-1]
+def queries_at(r: dict, rel: float, key: str = "split") -> float:
+    """Queries of an IQAE method (split or rb_iqae) at a relative error, from its measured error curve."""
+    x, y = np.array(r[key][0]), np.maximum.accumulate(np.array(r[key][1])[::-1])[::-1]
     return float(np.exp(np.interp(-np.log(rel), -np.log(y), np.log(x))))
 
 
@@ -605,10 +613,13 @@ def fig_scaling(D: dict) -> plt.Figure:
     """Fig 12: queries for 1% error against rarity, over layouts."""
     rob, rows = D["robust7"], D["cases"]["forty"]
     fig, axes = four_panels(4.3)
-    mk = {"Monte Carlo": "s", "importance": "v", "stratified": "^", "IQAE, split by shocks": "o", "Rao–Blackwell MC": "D", "IQAE, one circuit": "P"}
+    mk = {"Monte Carlo": "s", "importance": "v", "stratified": "^", "IQAE, split by shocks": "o", "Rao–Blackwell MC": "D", "IQAE, one circuit": "P",
+          "Rao–Blackwell + IQAE": "*"}
     curves = {"Monte Carlo": lambda r: r["base"]["Monte Carlo"] / 1e-4, "importance": lambda r: r["base"]["importance"] / 1e-4,
               "stratified": lambda r: r["base"]["stratified"] / 1e-4, "IQAE, split by shocks": lambda r: queries_at(r, 0.01),
               "Rao–Blackwell MC": lambda r: (r["sd"] / 0.01) ** 2 + r["pilot"]}
+    if "rb_iqae" in rob[0]:
+        curves["Rao–Blackwell + IQAE"] = lambda r: queries_at(r, 0.01, "rb_iqae")
     for ax, (kind, _) in zip(axes.flat, KINDS):
         seeds = sorted({r["seed"] for r in rob})
         G = [sorted([r for r in rob if r["seed"] == s and r["kind"] == kind], key=lambda r: r["x"]) for s in seeds]
@@ -618,7 +629,7 @@ def fig_scaling(D: dict) -> plt.Figure:
             Y = np.array([[f(r) for r in g] for g in G])
             Y = np.sort(Y, axis=0)
             ax.fill_between(x, Y[1], Y[-2], color=c, alpha=0.25, lw=0)  # middle three layouts
-            ax.plot(x, np.median(Y, 0), color=c, ls=ls, lw=lw, marker=mk[nm], ms=3.8, mfc="white" if mk[nm] in "sv^" else c, mew=1)
+            ax.plot(x, np.median(Y, 0), color=c, ls=ls, lw=lw, marker=mk[nm], ms=6 if mk[nm] == "*" else 3.8, mfc="white" if mk[nm] in "sv^" else c, mew=1)
         rs = [r for r in rows if r["kind"] == kind]
         c, ls, lw = METHOD["IQAE, one circuit"]
         ax.plot([rarity_of(r, rows) for r in rs], [r["queries"]["0.01"]["IQAE one"] for r in rs], color=c, ls=ls, lw=lw, marker="P", ms=4.5)
@@ -628,10 +639,12 @@ def fig_scaling(D: dict) -> plt.Figure:
         rare_axis(ax)
     fig.supylabel("Queries for 1% error", fontsize=9, x=0.015)
     hs = []
-    for nm in ("Monte Carlo", "importance", "stratified", "IQAE, one circuit", "IQAE, split by shocks", "Rao–Blackwell MC"):
+    for nm in ("Monte Carlo", "importance", "stratified", "IQAE, one circuit", "IQAE, split by shocks", "Rao–Blackwell MC", "Rao–Blackwell + IQAE"):
+        if nm not in curves and nm != "IQAE, one circuit":
+            continue
         c, ls, lw = METHOD[nm]
         hs.append(Line2D([], [], color=c, ls=ls, lw=lw, marker=mk[nm], ms=4, mfc="white" if mk[nm] in "sv^" else c, label=nm[0].upper() + nm[1:]))
-    fig.legend(handles=hs, loc="upper center", bbox_to_anchor=(0.54, 0.01), ncol=3, columnspacing=1.6, handlelength=2.6)
+    fig.legend(handles=hs, loc="upper center", bbox_to_anchor=(0.54, 0.01), ncol=4, columnspacing=1.6, handlelength=2.6)
     return fig
 
 
@@ -743,7 +756,7 @@ def fig_complexity(D: dict) -> plt.Figure:
             ax.hlines(y, min(q["RB-MC"], m), max(q["RB-MC"], q["IQAE split"], m), color=LIGHT, lw=1, zorder=1)
             ax.plot(q["RB-MC"], y, "D", color=RB, ms=5)
             ax.plot(q["IQAE split"], y, "o", color=SPLIT, ms=5.5)
-            ax.plot(m, y, "*", color="#009E73", ms=9, zorder=5)
+            ax.plot(m, y, "*", color=RBQ, ms=9, zorder=5)
         ax.set_yticks(range(4), list(names.values()) if j == 0 else [])
         ax.set_ylim(3.6, -0.6)
         ax.set_xlim((5e2, 4e5) if j == 0 else (5e3, 1e7))
@@ -753,7 +766,7 @@ def fig_complexity(D: dict) -> plt.Figure:
         ax.set_xlabel("Queries")
     fig.legend(handles=[Line2D([], [], marker="D", ls="", color=RB, ms=5, label="Rao–Blackwell MC"),
                         Line2D([], [], marker="o", ls="", color=SPLIT, ms=5.5, label="IQAE, split by shocks"),
-                        Line2D([], [], marker="*", ls="", color="#009E73", ms=9, label="Rao–Blackwell + IQAE")],
+                        Line2D([], [], marker="*", ls="", color=RBQ, ms=9, label="Rao–Blackwell + IQAE")],
                loc="upper center", bbox_to_anchor=(0.72, 0.03), ncol=3, handletextpad=0.1, columnspacing=1)
     return fig
 

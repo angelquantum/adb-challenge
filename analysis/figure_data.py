@@ -51,18 +51,28 @@ CROSS_RELS = np.geomspace(0.05, 2e-4, 60)  # wanted relative errors scanned for 
 
 
 def crossover(r: dict) -> float:
-    """Largest relative error at which IQAE split needs no more queries than RB-MC (0 if never)."""
+    """Largest relative error below which the better quantum method (IQAE split or RB+IQAE)
+    needs no more queries than RB-MC at every finer error (0 if it loses at the finest)."""
     from analysis.compare.queries_adb import budget_for
 
-    x, y = map(np.array, r["split"])
-    wins = [rel for rel in CROSS_RELS if budget_for(x, y, rel) <= (r["sd"] / rel) ** 2 + r["pilot"]]
-    return float(max(wins, default=0.0))
+    curves = [tuple(map(np.array, r[k])) for k in ("split", "rb_iqae") if k in r]
+
+    def quantum(rel: float) -> float:
+        return min(budget_for(x, y, rel) for x, y in curves)
+
+    edge = 0.0
+    for rel in CROSS_RELS[::-1]:  # finest first; stop at the first error where RB-MC is cheaper
+        if quantum(rel) > (r["sd"] / rel) ** 2 + r["pilot"]:
+            break
+        edge = rel
+    return float(edge)
 
 
 def regime_keys(border: dict, cases: dict, robust: list[dict]) -> dict:
     """The method map: exact border (limits_border.json), per question and rarity the median
-    RB-MC / IQAE crossover over layouts (cross), the better of RB-MC and IQAE split at 1% and
-    0.1% at 40 countries (best), and best brief sampler / IQAE at 1% per use case (gain)."""
+    RB-MC / quantum crossover over layouts (cross), the best of RB-MC, IQAE split and RB+IQAE
+    at 1% and 0.1% at 40 countries (best), and best brief sampler / best quantum at 1% per use
+    case (gain)."""
     from analysis.figures import by_kind
 
     cross = {}
@@ -72,14 +82,19 @@ def regime_keys(border: dict, cases: dict, robust: list[dict]) -> dict:
             per_seed.setdefault(r["seed"], []).append(crossover(r))
         cross[kind] = dict(med=np.median(np.array(list(per_seed.values())), axis=0).tolist())
 
+    def quantum(q: dict) -> tuple[float, str]:
+        """Fewest quantum queries and who: Q (IQAE split) or RQ (RB+IQAE)."""
+        return min((v, k) for k, v in (("Q", q["IQAE split"]), ("RQ", q.get("RB+IQAE"))) if v is not None)
+
     def pick(q: dict) -> str:
-        """RB, Q or tie (within a factor 1.3) at one accuracy."""
-        ratio = q["RB-MC"] / q["IQAE split"] if q["RB-MC"] is not None else 0.0
-        return "Q" if ratio >= 1.3 else "RB" if ratio <= 1 / 1.3 else "tie"
+        """RB, Q, RQ or tie (within a factor 1.3) at one accuracy."""
+        v, who = quantum(q)
+        ratio = q["RB-MC"] / v if q["RB-MC"] is not None else 0.0
+        return who if ratio >= 1.3 else "RB" if ratio <= 1 / 1.3 else "tie"
 
     def gain(r: dict) -> float:
         q = r["queries"]["0.01"]
-        return float(np.nanmin([q[m] for m in BRIEF]) / min(q["IQAE one"], q["IQAE split"]))
+        return float(np.nanmin([q[m] for m in BRIEF]) / min(q["IQAE one"], quantum(q)[0]))
 
     uses = [by_kind(cases["adb"]), by_kind(cases["five"])] + [by_kind(cases["forty"], lv) for lv in range(3)]
     best = [[[pick(r["queries"][rel]) for rel in ("0.01", "0.001")] for r in rows] for rows in uses[2:]]
