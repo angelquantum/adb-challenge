@@ -38,7 +38,7 @@ from analysis.model.model_a import (
     targets_given_pmf,
     targets_of_paths,
 )
-from quantum.portfolio import rain_of
+from quantum.portfolio import Portfolio, rain_of
 
 DELTA = 1e-6  # neglected probability; the harness floor for probabilities is 1e-4
 CHUNK = 20_000  # placements per batch, to bound memory
@@ -74,6 +74,20 @@ def family(
     own = np.r_[0.0, (1 - s) * r][None, :]
     G = cap_conv(stream_pmf(own, years), powers(q[None, :], Q))[:, 0, :]
     return A, mu, q, own[0], G
+
+
+def as_family(pf: Portfolio) -> tuple[np.ndarray, float, np.ndarray, np.ndarray, np.ndarray]:
+    """(A, mu, q, own, G) as family() gives them, for a Portfolio of identical countries whose
+    shared sources have one rate and the default sizes. ValueError for any other Portfolio."""
+    lam = pf.rates()[0]
+    A, rate, size, own = pf.quake_sources()
+    w = lam[0] / lam[0].sum()
+    if not (len(rate) and np.allclose(lam, lam[0]) and np.allclose(rate, rate[0])
+            and np.allclose(size[A > 0], w) and np.allclose(own, own[0])):
+        raise ValueError("not a group family: countries, source rates or sizes differ")
+    q, own0 = np.r_[0.0, w], np.r_[0.0, own[0]]
+    G = cap_conv(stream_pmf(own0[None, :], pf.years), powers(q[None, :], Q))[:, 0, :]
+    return A, rate[0] * pf.years, q, own0, G
 
 
 # ------------------------------------------------------------ exact solver

@@ -59,6 +59,7 @@ class Country:
 class Portfolio:
     countries: tuple[Country, ...]
     eq_m: float = 1.0  # shared earthquake multiplier m (eq. 4)
+    eq_freq: float = 1.0  # multiplies every earthquake rate (payment frequency)
     rain_m: float = 1.0  # precipitation rate multiplier
     rain_share: float = 0.25  # c_r = share * min_i mu_i
     years: int = 3
@@ -78,7 +79,7 @@ class Portfolio:
     def rates(self):
         """(lambda[i, k], Lambda[i], c, mu[i], c_r)."""
         lam, Lam = zip(*(compound_poisson_rates(c.eq_tail) for c in self.countries), strict=True)
-        Lam = np.array(Lam)
+        lam, Lam = self.eq_freq * np.array(lam), self.eq_freq * np.array(Lam)
         c = self.eq_m * float(np.mean([ci.rho * L for ci, L in zip(self.countries, Lam, strict=True)]))
         if not 0 <= c <= Lam.min():
             raise ValueError(f"shared EQ rate c={c:.4g} must lie in [0, min Lambda={Lam.min():.4g}]")

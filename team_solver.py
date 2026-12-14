@@ -20,7 +20,7 @@ def solve(model, samples, seed):
     pf = portfolio_from_qjlb(model)
     if METHOD == "exact":
         values = exact_targets(pf)
-        return to_result(model, values, values, values, {
+        return to_result(model.metric_names, values, values, values, {
             "method": "angelq_exact_factorised", "execution": "classical_cpu", "model_evaluations": 10})
 
     run = run_distributed_iqae(pf, epsilon=EPSILON, shots=SHOTS, seed=seed)
@@ -38,7 +38,7 @@ def solve(model, samples, seed):
         "circuit_sha256": distributed_circuit_sha256(pf),
         "quantum_execution": "quantum_simulator",
     }
-    return to_result(model, est[:, 0], est[:, 1], est[:, 2], resources, evidence)
+    return to_result(model.metric_names, est[:, 0], est[:, 1], est[:, 2], resources, evidence)
 
 
 if __name__ == "__main__":

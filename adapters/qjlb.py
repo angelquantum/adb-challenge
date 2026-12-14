@@ -57,12 +57,13 @@ def exact_targets(pf: Portfolio) -> np.ndarray:
     return out
 
 
-def to_result(model, est, lo, hi, resources, evidence=None) -> dict:
-    """Package estimates in the harness result format (metric order = our TARGETS order)."""
+def to_result(names, est, lo, hi, resources, evidence=None) -> dict:
+    """Package estimates in the harness result format; names[i] labels est[i], lo[i], hi[i]
+    (for a qjlb model: model.metric_names, in our TARGETS order)."""
     result = {
         "estimates": {name: {"estimate": float(est[i]), "ci95_low": float(lo[i]),
                              "ci95_high": float(hi[i])}
-                      for i, name in enumerate(model.metric_names)},
+                      for i, name in enumerate(names)},
         "resources": resources,
     }
     if evidence:

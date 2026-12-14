@@ -1,0 +1,6 @@
+{
+  "track": "angelq_real",
+  "name": "Central Asia, 5 countries (shared earthquakes by country pair)",
+  "threshold_fraction": 0.5,
+  "rain": true
+}

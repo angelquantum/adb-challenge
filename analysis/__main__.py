@@ -62,7 +62,7 @@ def main() -> None:
                     help="World Bank scenario JSON, added to the catalogue gates (repeatable)")
     ap.add_argument("--portfolio", type=Path, action="append", default=[],
                     help="portfolio file for the engine (repeatable; default: adb-base, "
-                         "model_a_pairs, portfolio40)")
+                         "central_asia, portfolio40)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--list", action="store_true", help="print the steps and exit")
     args = ap.parse_args()

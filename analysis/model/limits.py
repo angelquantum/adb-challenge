@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -33,7 +34,7 @@ from analysis.model.model_a import (
     target_names,
 )
 from analysis.model.overlap import family, mc, windows
-from quantum.portfolio import rain_of
+from quantum.portfolio import Portfolio, rain_of
 
 DELTA = 1e-5
 MAX_STATES = 300_000
@@ -53,6 +54,18 @@ def groups(layout: str, n: int, w: int, seed: int = 0) -> np.ndarray:
                 A[a, c] = A[b, d] = 0
                 A[a, d] = A[b, c] = 1
     return A
+
+
+def group_portfolio(
+    terms: dict, n: int, size: int, shared: float, freq: float = 1.0, layout: str = "mixed", seed: int = 0,
+    t_fraction: float = 0.3, rain: bool = True,
+) -> Portfolio:
+    """n average countries in groups of `size`; the groups carry a share `shared` of every
+    country's earthquake rate, freq multiplies the rates. T = t_fraction x all quake sub-limits."""
+    pf = replace(average_portfolio(terms, n, rain), eq_freq=freq, threshold=t_fraction * n * SUBLIMIT_USD)
+    A = groups(layout, n, size, seed)
+    rate = shared * pf.rates()[1][0] / (A.sum(axis=0)[0] if len(A) else 1)  # each country is in the same number of groups
+    return replace(pf, groups=tuple((tuple(np.flatnonzero(a)), rate) for a in A))
 
 
 def order_groups(A: np.ndarray, starts: int = 6) -> list[int]:
