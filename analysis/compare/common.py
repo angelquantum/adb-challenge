@@ -1,0 +1,60 @@
+"""Shared by the compare steps, the engine and the figures: the brief's sampler names, and
+simulated stratified IQAE (one adaptive run, and the queries for a wanted error)."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from quantum.iqae import Iqae
+from quantum.stratified.iqae import SHOTS, ideal, one_case
+
+BRIEF = ("Monte Carlo", "Sobol", "stratified", "importance")  # the brief's four samplers
+
+
+def budget_for(budgets: np.ndarray, rmse: np.ndarray, rel: float) -> float:
+    """First budget whose error stays below rel (log-log interpolation). Beyond the largest
+    budget: extend the line through the last 5 points (inf if it barely falls)."""
+    x, y = np.log(budgets), np.log(np.maximum(rmse, 1e-12))
+    y = np.maximum.accumulate(y[::-1])[::-1]  # worst error from here on
+    t = np.log(rel)
+    below = np.flatnonzero(y <= t)
+    if len(below) == 0:
+        slope, icpt = np.polyfit(x[-5:], y[-5:], 1)
+        return float(np.exp((t - icpt) / slope)) if slope < -0.2 else np.inf
+    i = below[0]
+    if i == 0:
+        return float(budgets[0])
+    return float(np.exp(np.interp(-t, [-y[i - 1], -y[i]], [x[i - 1], x[i]])))
+
+
+def best_fit(r: Iqae) -> float:
+    """Posterior-mean amplitude inside the IQAE interval, from the likelihood of all rounds
+    (a better point estimate than the interval middle)."""
+    if not r.pool:
+        return r.mid
+    th = np.linspace(r.lo, r.hi, 801)
+    ll = np.zeros_like(th)
+    for k, (h, s) in r.pool.items():
+        pr = np.clip(np.sin((2 * k + 1) * th) ** 2, 1e-12, 1 - 1e-12)
+        ll += h * np.log(pr) + (s - h) * np.log(1 - pr)
+    like = np.exp(ll - ll.max())  # subtract the max so exp() does not underflow
+    return float(like @ np.sin(th) ** 2 / like.sum())
+
+
+def estimates_by_budget(
+    weights: np.ndarray, amps: np.ndarray, fixed: float, budgets: np.ndarray, rng: np.random.Generator
+) -> list[tuple[float, int]]:
+    """One adaptive run of stratified IQAE (cases weights, amplitudes amps, known part fixed):
+    (estimate, queries actually spent) each time the next budget would be exceeded."""
+    runs = [one_case(ideal(a)) for a in amps]
+    w, out, used = np.asarray(weights), [], 0
+    while True:
+        gain = [x * r.half / (2 * r.next_k() + 1) for x, r in zip(w, runs)]
+        r = runs[int(np.argmax(gain))]
+        cost = SHOTS * (2 * r.next_k() + 1)
+        while len(out) < len(budgets) and used + cost > budgets[len(out)]:
+            out.append((fixed + sum(x * best_fit(z) for x, z in zip(w, runs)), used))
+        if len(out) == len(budgets):
+            return out
+        r.step(rng)
+        used += cost

@@ -189,7 +189,7 @@ def border(
     out, hi = [], f_hi
     for n in ns:
         lo, top, A = np.log(f_lo), np.log(hi), A_of(n)
-        ok = lambda f: _finishes(A, *mu_G_of(n, f), budget)
+        ok = lambda f: finishes(A, *mu_G_of(n, f), budget)
         if ok(hi):
             out.append((n, hi))
             continue
@@ -206,7 +206,7 @@ def border(
     return out
 
 
-def _finishes(A: np.ndarray, mu: float, G: np.ndarray, budget: float) -> bool:
+def finishes(A: np.ndarray, mu: float, G: np.ndarray, budget: float) -> bool:
     """Does the exact solver finish within the budget?"""
     try:
         merged_exact(A, mu, G, budget)

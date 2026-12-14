@@ -123,7 +123,7 @@ def adb_portfolio(n: int, scenario: str | Scenario = "adb-base") -> Portfolio:
                      threshold=s.threshold * n / 2)
 
 
-def _own_eq_pmf(lam_own: np.ndarray, years: int) -> np.ndarray:
+def own_eq_pmf(lam_own: np.ndarray, years: int) -> np.ndarray:
     """Capped quarter steps (0..4) from the country's own-only compound-Poisson stream."""
     G = np.zeros((5, 5))
     for a in range(5):
@@ -172,7 +172,7 @@ def shock_model(pf: Portfolio) -> tuple[np.ndarray, np.ndarray]:
 
     cond = np.zeros((pf.n, 5**G, 2, 5, 2))  # [i, K_1..K_G (K_1 fastest), J, q, r]
     for i in range(pf.n):
-        quake = _own_eq_pmf(own[i], Y)[None, :]  # quake steps given the counts of groups so far
+        quake = own_eq_pmf(own[i], Y)[None, :]  # quake steps given the counts of groups so far
         for g in range(G):
             if A[g, i]:  # pw[K] = steps after K events of this group's size in country i
                 pw = [np.eye(K_CAP + 1)[0]]

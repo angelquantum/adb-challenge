@@ -16,7 +16,7 @@ from ..monolithic.circuits import (
     DEVICES,
     Circuit,
     CircuitSampler,
-    _cascade,
+    cascade,
     grover_operator,
     multiplexed_ry,
 )
@@ -119,7 +119,7 @@ def _local_preparation(law):
     mass = np.zeros(1 << len(wires))
     mass[:len(law.probabilities)] = law.probabilities / law.probabilities.sum()
     ops = []
-    _cascade(ops, [], wires, mass[None, :])
+    cascade(ops, [], wires, mass[None, :])
     return ops
 
 

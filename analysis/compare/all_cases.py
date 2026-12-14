@@ -23,7 +23,7 @@ from pathlib import Path
 import numpy as np
 from scipy.stats import poisson, qmc
 
-from analysis.compare.queries_adb import budget_for, estimates_by_budget
+from analysis.compare.common import BRIEF, budget_for, estimates_by_budget
 from analysis.model import limits, model_a
 from analysis.model.model_a import (
     SUBLIMIT_USD,
@@ -311,7 +311,7 @@ def show(title: str, rows: list[dict], rel: float = 0.01) -> None:
     print(f"  {'target':>26} {'value':>10} {'MC':>9} {'Sobol':>9} {'strat.':>9} {'import.':>9} {'IQAE one':>9} {'split':>9} {'RB-MC':>9} {'gain':>7}")
     for r in rows:
         q = r["queries"][str(rel)]
-        best = np.nanmin([q[k] for k in ("Monte Carlo", "Sobol", "stratified", "importance")])
+        best = np.nanmin([q[k] for k in BRIEF])
         gain = best / min(q["IQAE one"], q["IQAE split"])
         print(f"  {r['target']:>26} {r['value']:>10.3g} {q['Monte Carlo']:>9.2g} {q['Sobol']:>9.2g} {q['stratified']:>9.2g} {q['importance']:>9.2g} "
               f"{q['IQAE one']:>9.2g} {q['IQAE split']:>9.2g} {'exact' if q['RB-MC'] is None else format(q['RB-MC'], '.2g'):>9} {gain:>6.1f}x", flush=True)

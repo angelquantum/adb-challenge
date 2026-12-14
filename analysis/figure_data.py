@@ -13,6 +13,8 @@ from pathlib import Path
 
 import numpy as np
 
+from analysis.compare.common import BRIEF, budget_for
+
 
 def _read(out: Path, name: str):
     """A step's JSON output, or None if that step has not run."""
@@ -46,15 +48,12 @@ def shock_split_keys(forty: list[dict]) -> dict:
     return dict(hard=hard, strat_iqae=depth)
 
 
-BRIEF = ("Monte Carlo", "Sobol", "stratified", "importance")
 CROSS_RELS = np.geomspace(0.05, 2e-4, 60)  # wanted relative errors scanned for the RB-MC / IQAE crossover
 
 
 def crossover(r: dict) -> float:
     """Largest relative error below which the better quantum method (IQAE split or RB+IQAE)
     needs no more queries than RB-MC at every finer error (0 if it loses at the finest)."""
-    from analysis.compare.queries_adb import budget_for
-
     curves = [tuple(map(np.array, r[k])) for k in ("split", "rb_iqae") if k in r]
 
     def quantum(rel: float) -> float:

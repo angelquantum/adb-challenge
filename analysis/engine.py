@@ -31,7 +31,7 @@ from scipy.stats import poisson
 
 from adapters.qjlb import portfolio_from_qjlb, to_result
 from analysis.compare import all_cases as ac
-from analysis.compare.queries_adb import budget_for, estimates_by_budget
+from analysis.compare.common import budget_for, estimates_by_budget
 from analysis.model import limits, model_a
 from analysis.model.model_a import Rain
 from analysis.model.overlap import as_family

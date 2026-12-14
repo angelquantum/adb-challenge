@@ -55,7 +55,7 @@ def multiplexed_ry(angles, controls, target: int) -> list:
     return ops
 
 
-def _cascade(ops: list, controls, targets, cond: np.ndarray) -> None:
+def cascade(ops: list, controls, targets, cond: np.ndarray) -> None:
     """Prepare sqrt(cond[c, x]) on `targets` for every basis state c of `controls`.
 
     cond: (2^len(controls), 2^len(targets)), rows sum to 1 (or 0 if never reached). Bits are
@@ -92,9 +92,9 @@ def state_preparation(m: PortfolioModel) -> tuple[list, range, list[range]]:
         latent[0, K | (J << 3)] = m.pz[2 * K + J]
         for q, r in itertools.product(range(5), range(2)):
             table[:, K | (J << 3), q | (r << 3)] = m.cond[:, 2 * K + J, 2 * q + r]
-    _cascade(ops, [], lat, latent)
+    cascade(ops, [], lat, latent)
     for i, reg in enumerate(regs):
-        _cascade(ops, lat, reg, table[i])
+        cascade(ops, lat, reg, table[i])
     return ops, lat, regs
 
 
@@ -154,7 +154,7 @@ def all_pay_oracle(m: PortfolioModel) -> Circuit:
     for reg, flag in zip(regs, flags, strict=True):
         ops.append(qml.MultiControlledX(wires=(*reg, flag), control_values=[0] * len(reg), work_wires=anc))
         ops.append(qml.X(wires=flag))
-    ops.append(_mcx(flags, obj, anc))
+    ops.append(mcx(flags, obj, anc))
     return Circuit(tuple(ops), obj + 1 + len(anc), obj, anc)
 
 
@@ -163,7 +163,7 @@ def all_exhausted_oracle(m: PortfolioModel) -> Circuit:
     obj = 4 + 4 * m.n
     anc = tuple(range(obj + 1, obj + 1 + max(1, 2 * m.n - 2)))
     ops, _, regs = state_preparation(m)
-    ops.append(_mcx([q for reg in regs for q in (reg[2], reg[3])], obj, anc))
+    ops.append(mcx([q for reg in regs for q in (reg[2], reg[3])], obj, anc))
     return Circuit(tuple(ops), obj + 1 + len(anc), obj, anc)
 
 
@@ -194,7 +194,7 @@ def oracle(m: PortfolioModel, target: str, kind: str = "scalable") -> Circuit:
     return loss_register_oracle(m, target)
 
 
-def _mcx(controls, target, work_wires):
+def mcx(controls, target, work_wires):
     if len(controls) == 1:
         return qml.CNOT(wires=(*controls, target))
     return qml.MultiControlledX(wires=(*controls, target), work_wires=work_wires)
@@ -210,7 +210,7 @@ def grover_operator(A: Circuit, aux: int | None = None) -> Circuit:
     ops = [qml.Z(wires=A.objective)]
     ops.extend(qml.adjoint(op, lazy=False) for op in reversed(A.operations))
     ops.extend(flips)
-    ops.extend((qml.Hadamard(wires=target), _mcx(controls, target, work), qml.Hadamard(wires=target)))
+    ops.extend((qml.Hadamard(wires=target), mcx(controls, target, work), qml.Hadamard(wires=target)))
     ops.extend(flips)
     ops.extend(A.operations)
     return Circuit(tuple(ops), A.num_qubits + aux, A.objective, work)

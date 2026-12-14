@@ -17,9 +17,8 @@ from pathlib import Path
 import numpy as np
 
 from analysis.compare.all_cases import RELS
-from analysis.compare.queries_adb import budget_for
+from analysis.compare.common import BRIEF, budget_for
 
-BRIEF = ("Monte Carlo", "Sobol", "stratified", "importance")
 QUANTUM = ("IQAE one", "IQAE split", "RB+IQAE")
 METHODS = (*BRIEF, "RB-MC", *QUANTUM)
 

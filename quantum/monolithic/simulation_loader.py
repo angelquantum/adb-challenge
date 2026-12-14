@@ -19,8 +19,8 @@ import numpy as np
 import pennylane as qml
 from scipy.stats import poisson
 
-from ..portfolio import K_CAP, TARGETS, Portfolio, PortfolioModel, _own_eq_pmf, loss_unit
-from .circuits import Circuit, _cascade, _mcx, multiplexed_ry
+from ..portfolio import K_CAP, TARGETS, Portfolio, PortfolioModel, loss_unit, own_eq_pmf
+from .circuits import Circuit, cascade, mcx, multiplexed_ry
 
 S_BITS = 4  # s_i <= 4 + 4 + 3 + 2 + 1 = 14
 MARK_CAPS = (4, 3, 2, 1)  # k_{i,e} capped at 5 - e
@@ -121,7 +121,7 @@ class SimulationLoader:
             self.R.append(R)
             self.f.append(f)
             pE = np.zeros(8)
-            pE[:5] = _own_eq_pmf((Lam[i] - c) * w, Y)
+            pE[:5] = own_eq_pmf((Lam[i] - c) * w, Y)
             self.inputs.append(self._cascade_input(f"E{i}", s[:3], pE))
             for e, (reg, cap) in enumerate(zip(marks, MARK_CAPS, strict=True)):
                 if not reg:
@@ -147,7 +147,7 @@ class SimulationLoader:
     @staticmethod
     def _cascade_input(name, wires, probs) -> Input:
         ops = []
-        _cascade(ops, [], list(wires), probs[None, :])
+        cascade(ops, [], list(wires), probs[None, :])
         return Input(name, tuple(wires), probs, tuple(ops))
 
     # ---------------------------------------------------------------- core arithmetic
@@ -241,7 +241,7 @@ class SimulationLoader:
             def act_obj(bits):
                 bits[:, obj] ^= np.all(bits[:, list(flags)], axis=1)
 
-            blocks.append(Block("obj = all pay", (_mcx(flags, obj, anc),), act_obj))
+            blocks.append(Block("obj = all pay", (mcx(flags, obj, anc),), act_obj))
             return blocks, obj, None, obj + 1 + len(anc), anc
         if target == "all_exhausted":
             obj = start
