@@ -16,7 +16,7 @@ from quantum.portfolio import (
     loss_distribution,
     shock_model,
 )
-from quantum.resources import logical_estimate
+from quantum.resources import logical_estimate, t_count
 
 
 @pytest.mark.parametrize("sc", list(SCENARIOS))
@@ -138,3 +138,12 @@ def test_round_at_a_time_reproduces_iqae(a):
         r.step(rng)
     assert (r.calls, tuple(r.powers)) == (res.queries, res.powers)
     assert (np.sin(r.lo) ** 2, np.sin(r.hi) ** 2) == res.ci
+
+
+def test_t_count_with_rain():
+    """Earthquake-only loader unchanged; rain adds J + one bit per country and a wider total."""
+    t, rot, tof, q = t_count(40, 5, 40, 2090)
+    assert (rot, tof, q) == (1400, 1648, 383)
+    t2, rot2, tof2, q2 = t_count(40, 5, 40, 2090, rain=True)
+    assert rot2 == rot + 1 + 2 * 40 and q2 == q + 1 + 40 + 2 * 3  # total register 8 -> 11 bits
+    assert tof2 > tof and t2 > t

@@ -204,9 +204,8 @@ def solve_groups(title: str, pf: Portfolio, kp: int, kf: int, accuracy: float, b
         print(f"  {k:>16} {rival:>13} {row[rival] / row['IQAE split']:>11.1f}x | {pick:>11} {est:>11.4g} {used:>9,} {est / check[i] - 1:>+7.2%}")
         results.append(dict(target=k, estimate=float(est), low=float(max(est - half, 0)), high=float(est + half), method=pick,
                             queries=int(used), predicted=row, brief_best=rival))
-    qubits = t_count(n, size, len(A), 100)[3]
-    print(f"  quantum gain = best of the brief's samplers / IQAE split, in queries. A real run needs about {qubits} logical qubits"
-          " (earthquakes only; rain not yet counted).")
+    qubits = t_count(n, size, len(A), 100, rain=rain is not None)[3]
+    print(f"  quantum gain = best of the brief's samplers / IQAE split, in queries. A real run needs about {qubits} logical qubits.")
     return results
 
 

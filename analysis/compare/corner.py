@@ -146,7 +146,7 @@ def run(
         p, se, N = smart_mc(A, mu, G, frac * n * Q, rng, rain=rain)
         t_smart = time.perf_counter() - t0
         calls, kmax, rmse = iqae_cost(p, rng)
-        tc, rot, tof, qubits = t_count(n, w, K, kmax)
+        tc, rot, tof, qubits = t_count(n, w, K, kmax, rain=rain is not None)
         t_plain = per_path * (1 - p) / (p * REL**2)  # paths for 5% error on a Bernoulli(p)
         t_q = [calls * tc / x for x in T_RATES]
         print(f"{frac:>5.0%} {p:>9.2e} {t_plain:>9.3g} {t_smart:>9.2f} {N:>8,} {calls:>10.3g} {kmax:>7.0f} {tc:>8.3g} "

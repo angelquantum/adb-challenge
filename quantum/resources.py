@@ -36,17 +36,21 @@ def logical_estimate(qubits: int, t_A: int, rot_A: int, t_Q: int, rot_Q: int, qu
     return out
 
 
-def t_count(n: int, w: int, K: int, kmax: int, quarters: int = 4) -> tuple[float, int, int, int]:
+def t_count(n: int, w: int, K: int, kmax: int, quarters: int = 4, rain: bool = False) -> tuple[float, int, int, int]:
     """T gates, rotations, Toffolis and logical qubits of one call of the simulation loader A
     for n countries in K shared groups of w (payouts in quarters, uncompiled).
     Per source: 2 qubits (0..3 shocks), 3 rotations. Per country: a 3-bit hit counter (w
     additions, computed and undone), 4 payout bits set by counter-controlled RYs (8 rotations),
     an addition into the total. One final comparison. Rotations cost 3 log2(1/delta) T with a
-    1e-3 budget over the deepest circuit, a Toffoli 4 T; routing and QEC overhead left out."""
-    bits = int(np.ceil(np.log2(n * quarters + 1)))  # width of the total-loss register
-    rotations = 3 * K + 32 * n
-    toffoli = n * (2 * 3 * w + 3 + bits) + bits
+    1e-3 budget over the deepest circuit, a Toffoli 4 T; routing and QEC overhead left out.
+    rain: one shared-rain qubit J (1 rotation); per country a rain bit set by an RY controlled
+    on J = 0 (2 rotations) and a CNOT from J, and a second addition into the total. The total
+    then counts in 2.5m units (quarter = 7, rain = 4), so its register is wider."""
+    top = n * (7 * quarters + 4) if rain else n * quarters  # largest total in register units
+    bits = int(np.ceil(np.log2(top + 1)))  # width of the total-loss register
+    rotations = 3 * K + 32 * n + (1 + 2 * n if rain else 0)
+    toffoli = n * (2 * 3 * w + 3 + bits * (2 if rain else 1)) + bits
     delta_s = 1e-3 / (rotations * (2 * kmax + 1))  # error per rotation
     t = rotations * 3 * np.log2(1 / delta_s) + 4 * toffoli
-    qubits = 2 * K + 6 + 7 * n + 2 * bits + 1
+    qubits = 2 * K + 6 + 7 * n + 2 * bits + 1 + (1 + n if rain else 0)
     return t, rotations, toffoli, qubits
