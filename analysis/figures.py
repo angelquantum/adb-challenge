@@ -1,4 +1,4 @@
-"""Report figures (fig1..fig13 PDFs) from figure_data.json.
+"""Report figures (fig1..fig14 PDFs) from figure_data.json.
 
     python -m analysis --data-dir <harness>/data --steps figures
 
@@ -698,12 +698,73 @@ def fig_loader(D: dict) -> plt.Figure:
     return fig
 
 
+# ------------------------------------------- Figure 14: complexity and RB+IQAE
+def fig_complexity(D: dict) -> plt.Figure:
+    """Fig 14: complexity formulas against simulated queries; RB-MC, split and RB+IQAE."""
+    C = D["cases"]
+    forty = [r for r in C["forty"] if r["kind"] != "loss"]
+    # (a) one circuit: 16 sqrt((1 - p) / p) / delta; split: 16 A / (p delta), A = (sum (w sqrt(a (1 - a)))^(2/3))^(3/2)
+    items = [(r, r["value"] / r["scale"]) for key in ("adb", "five", "forty") for r in C[key]]
+    one = np.array([(np.sqrt((1 - q) / q) / x, r["queries"][str(x)]["IQAE one"]) for r, q in items if 0 < q < 1 for x in (0.05, 0.01, 0.001)])
+    one = one[one[:, 1] <= 4.2e6]  # only runs that reached the error inside the simulated budget
+    split = []
+    for r in forty:
+        st = r["strata"]
+        W, a, L = np.array(st["W"]), np.array(st["a"]) / st["scale"], np.array(st["listed"], bool)
+        p = W @ a
+        k = ~L & (W > 1e-4 * p) & (a > 0)
+        A = ((W[k] * np.sqrt(a[k] * (1 - a[k]))) ** (2 / 3)).sum() ** 1.5
+        split += [(A / p / x, r["queries"][str(x)]["IQAE split"]) for x in (0.05, 0.01, 0.001)]
+    split = np.array(split)
+    fig = plt.figure(figsize=(WIDTH, 2.75))
+    ax = fig.add_axes([0.085, 0.17, 0.335, 0.74])
+    ax.plot(np.logspace(2, 9, 10), np.logspace(2, 9, 10), color=DARK, lw=0.8)
+    for v, c, nm in ((one, MONO, "one circuit"), (split, SPLIT, "split by shocks")):
+        if len(v):
+            ax.plot(16 * v[:, 0], v[:, 1], "o", ms=3.6, color=c, mec="white", mew=0.3, label=nm)
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set(xlim=(2e2, 3e7), ylim=(2e2, 3e7), xlabel="Queries, formula", ylabel="Queries, simulated")
+    pow10(ax.xaxis, 2)
+    pow10(ax.yaxis, 2)
+    ax.xaxis.set_major_locator(FixedLocator([1e3, 1e5, 1e7]))
+    ax.yaxis.set_major_locator(FixedLocator([1e3, 1e5, 1e7]))
+    ax.legend(loc="lower right", handletextpad=0.1, borderpad=0.2)
+    ax.set_title("(a) Formula against simulation")
+
+    # (b, c) 40 countries, the questions at about 1 in 100,000
+    names = {"pay": "Joint\npayment", "tail": "Loss > T", "stop": "Stop-loss", "full": "Joint\nexhaustion"}
+    for j, rel in enumerate(("0.01", "0.001")):
+        ax = fig.add_axes([0.525 + 0.24 * j, 0.17, 0.225, 0.74])
+        ax.set_xscale("log")
+        for y, kind in enumerate(names):
+            q = [x for x in forty if x["kind"] == kind][1]["queries"][rel]
+            m = q["RB+IQAE"]
+            ax.hlines(y, min(q["RB-MC"], m), max(q["RB-MC"], q["IQAE split"], m), color=LIGHT, lw=1, zorder=1)
+            ax.plot(q["RB-MC"], y, "D", color=RB, ms=5)
+            ax.plot(q["IQAE split"], y, "o", color=SPLIT, ms=5.5)
+            ax.plot(m, y, "*", color="#009E73", ms=9, zorder=5)
+        ax.set_yticks(range(4), list(names.values()) if j == 0 else [])
+        ax.set_ylim(3.6, -0.6)
+        ax.set_xlim((5e2, 4e5) if j == 0 else (5e3, 1e7))
+        ax.grid(axis="y", visible=False)
+        pow10(ax.xaxis, 1)
+        ax.set_title(f"({'bc'[j]}) {'1%' if j == 0 else '0.1%'} error")
+        ax.set_xlabel("Queries")
+    fig.legend(handles=[Line2D([], [], marker="D", ls="", color=RB, ms=5, label="Rao–Blackwell MC"),
+                        Line2D([], [], marker="o", ls="", color=SPLIT, ms=5.5, label="IQAE, split by shocks"),
+                        Line2D([], [], marker="*", ls="", color="#009E73", ms=9, label="Rao–Blackwell + IQAE")],
+               loc="upper center", bbox_to_anchor=(0.72, 0.03), ncol=3, handletextpad=0.1, columnspacing=1)
+    return fig
+
+
 FIGURES = {
     "fig1_method": fig_method, "fig2_dependence": fig_dependence, "fig3_calibration": fig_calibration,
     "fig4_overlap": fig_overlap, "fig5_exact_limits": fig_limits, "fig6_shock_split": fig_split,
     "fig7_circuit_check": fig_circuit, "fig8_queries_all": fig_queries_all,
     "fig9_queries_40countries": fig_queries_hard, "fig10_runtime": fig_runtime,
     "fig11_method_map": fig_regime, "fig12_scaling": fig_scaling, "fig13_loader_circuit": fig_loader,
+    "fig14_complexity": fig_complexity,
 }
 
 # data each figure reads: "a.b" = key b inside key a; "a.b.0.c" = field c of the first row of a.b
@@ -719,6 +780,7 @@ NEEDS = {
     "fig10_runtime": ["cases.forty.0.seconds"],
     "fig11_method_map": ["regime"],
     "fig12_scaling": ["robust7", "cases.forty"],
+    "fig14_complexity": ["cases.adb.0.scale", "cases.five.0.scale", "cases.forty.1.strata.listed", "cases.forty.1.rb_iqae"],
 }
 
 

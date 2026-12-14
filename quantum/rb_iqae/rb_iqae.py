@@ -58,18 +58,21 @@ def patterns(S: int, n: int, w: int = 5) -> list[tuple[int, int, int, int, int]]
     return out
 
 
-def pattern_table(S_max: int, n: int, G: np.ndarray, targets: dict) -> tuple[dict, np.ndarray, np.ndarray]:
+def pattern_table(
+    S_max: int, n: int, G: np.ndarray, targets: dict, rain=None, w: int = 5
+) -> tuple[dict, np.ndarray, np.ndarray]:
     """f (scaled to [0, 1]) for every pattern, and its lowest and highest value for every S.
-    A pattern is evaluated once and reused for every S that allows it."""
+    A pattern is evaluated once and reused for every S that allows it. Rain is the same for
+    every country, so f still depends only on the pattern."""
     scale = np.array([t[2] or 1.0 for t in targets.values()])
     table, lo, hi = {}, [], []
     for S in range(S_max + 1):
-        P = patterns(S, n)
+        P = patterns(S, n, w)
         new = [h for h in P if h not in table]
         for i in range(0, len(new), 4000):
             # one representative hit vector per pattern: h[j] countries with j hits
             hits = np.array([np.repeat(np.arange(Q + 1), h) for h in new[i : i + 4000]])
-            table.update(zip(new[i : i + 4000], ac.moments(hits, G, targets)[0] / scale))
+            table.update(zip(new[i : i + 4000], ac.moments(hits, G, targets, rain)[0] / scale))
         v = np.array([table[h] for h in P])
         lo.append(v.min(axis=0))
         hi.append(v.max(axis=0))
@@ -154,10 +157,9 @@ def costs(
     """p and, per relative error, queries of (RB-MC, RB+IQAE, plain split) for target i."""
     p = W @ a[:, i]
     q = ~L & (W > 1e-4 * p) & (a[:, i] > 0)
-    known, width = W[L] @ a[L, i], (hi - lo)[q, i]
-    # RB+IQAE: estimate where inside [lo, hi] the mean sits; lo is known for free
-    amp, fixed = np.clip((a[q, i] - lo[q, i]) / width, 1e-12, 1 - 1e-12), known + W[q] @ lo[q, i]
-    rb_iqae = ac.iqae_curve(W[q] * width, amp, fixed, fixed + (W[q] * width) @ amp, reps, seed)
+    known = W[L] @ a[L, i]
+    rw, amp, fixed, _ = ac.rb_iqae_parts(W, a[:, i], lo[:, i], hi[:, i], L)  # RB+IQAE: mean inside [lo, hi]
+    rb_iqae = ac.iqae_curve(rw, amp, fixed, fixed + rw @ amp, reps, seed)
     split = ac.iqae_curve(W[q], a[q, i], known, known + W[q] @ a[q, i], reps, seed + 5000)
     rb = lambda d: (W[~L] @ sd[~L, i] / p / d) ** 2 + 50 * (~L).sum()  # Neyman allocation + pilots
     return p, {d: (rb(d), ac.budget_for(*rb_iqae, d), ac.budget_for(*split, d)) for d in rels}

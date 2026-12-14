@@ -6,7 +6,8 @@ At 40 countries "joint" becomes "at least k of 40": all 40 exhausted has P ~ 4e-
 Earthquakes and rain (the brief's rain model), unless run with with_rain=False.
 Methods: the brief's four samplers (organisers' own on five countries; carried over for 40:
 Sobol over all shocks and payouts, stratified by the number of shared shocks, importance
-year by year), IQAE with one circuit, IQAE split by shocks, and Rao-Blackwell MC (RB-MC).
+year by year), IQAE with one circuit, IQAE split by shocks, Rao-Blackwell MC (RB-MC) and
+Rao-Blackwell inside IQAE (RB+IQAE: IQAE only locates the mean inside each case's proven range).
 Accuracy = relative RMSE; query = one path or one call of A or A-dagger; IQAE is noiseless.
 Parts: five, forty, and robust (forty again on other random group layouts).
 """
@@ -200,7 +201,10 @@ def path_values(targets: dict, rain_limit: float = 0.0) -> Callable[..., np.ndar
 
 # ---------------------------------------------------------------- quantum
 def iqae_curve(weights, amps, fixed: float, p: float, reps: int, seed: int) -> list[np.ndarray]:
-    """[mean queries spent, relative RMSE] at each of BUDGETS, over reps runs."""
+    """[mean queries spent, relative RMSE] at each of BUDGETS, over reps runs. With no case
+    left for IQAE the value is known: one query (the floor of the log scale), its exact error."""
+    if len(weights) == 0:
+        return [np.ones(len(BUDGETS)), np.full(len(BUDGETS), abs(fixed / p - 1) if p > 0 else 0.0)]
     e = np.array([estimates_by_budget(weights, amps, fixed, BUDGETS, np.random.default_rng(seed + i)) for i in range(reps)])
     rmse = np.sqrt(np.mean((e[:, :, 0] / p - 1) ** 2, axis=0))
     return [np.maximum(e[:, :, 1].mean(axis=0), 1.0), rmse]
@@ -214,16 +218,36 @@ def quantum_parts(weights: np.ndarray, amps: np.ndarray, listed: np.ndarray) -> 
     return weights[keep], amps[keep], (weights * amps)[listed].sum(), p
 
 
+def rb_iqae_parts(
+    weights: np.ndarray, amps: np.ndarray, lo: np.ndarray, hi: np.ndarray, listed: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, float, float]:
+    """RB+IQAE (quantum/rb_iqae): in each case the target lies in a proven range [lo, hi], so
+    IQAE only estimates where the mean sits, amplitude (a - lo) / (hi - lo) with weight
+    w (hi - lo); lo is known for free. Same cases as quantum_parts; a case of zero width is
+    known. Returns the IQAE weights and amplitudes, the known part, and p."""
+    p, width = weights @ amps, hi - lo
+    known = listed | (width <= 1e-15)
+    keep = ~known & (weights > 1e-4 * p) & (amps > 0)
+    amp = np.clip((amps - lo)[keep] / width[keep], 1e-12, 1 - 1e-12)
+    return weights[keep] * width[keep], amp, (weights * amps)[known].sum() + weights[keep] @ lo[keep], p
+
+
 def analyse(
     name: str, tg: tuple, weights, mean, listed, base: dict, sobol: list, sd: float | None, pilot: int,
-    reps: int, seed: int, depth: bool = True,
+    reps: int, seed: int, depth: bool = True, lo=None, hi=None,
 ) -> dict:
     """Everything about one target of one portfolio: queries of every method at each of
-    RELS, and the deepest circuit (kmax) of both IQAE variants."""
+    RELS, and the deepest circuit (kmax) of the IQAE variants: [one, split(, RB+IQAE)].
+    lo, hi = proven range of the target in each case (RB+IQAE); None where every case is exact."""
     weights, listed = np.asarray(weights), np.asarray(listed)
     w, a, fixed, p = quantum_parts(weights, mean / tg[2], listed)
     one, split = iqae_curve([1.0], [p], 0.0, p, reps, seed), iqae_curve(w, a, fixed, p, reps, seed + 10_000)
-    row = dict(target=name, kind=tg[0], x=tg[1], value=p * tg[2], base=base, sobol=sobol, one=one, split=split, sd=sd, pilot=pilot)
+    row = dict(target=name, kind=tg[0], x=tg[1], value=p * tg[2], scale=tg[2], base=base, sobol=sobol, one=one, split=split,
+               sd=sd, pilot=pilot)
+    rbq = None
+    if lo is not None:
+        rbq = rb_iqae_parts(weights, mean / tg[2], np.asarray(lo) / tg[2], np.asarray(hi) / tg[2], listed)
+        row["rb_iqae"] = iqae_curve(rbq[0], rbq[1], rbq[2], p, reps, seed + 20_000)
     row["queries"] = {}
     for rel in RELS:
         q = {k: v / rel**2 for k, v in base.items()}
@@ -231,6 +255,7 @@ def analyse(
         q["Sobol"] = budget_for(x, y, rel) if y[-1] < 0.8 else np.nan
         q["IQAE one"], q["IQAE split"] = (budget_for(*c, rel) for c in (one, split))
         q["RB-MC"] = (sd / rel) ** 2 + pilot if sd is not None else None
+        q["RB+IQAE"] = budget_for(*row["rb_iqae"], rel) if rbq is not None else None
         row["queries"][str(rel)] = q
     if depth:  # longest circuit, 95% interval of +- the wanted error
         row["kmax"] = {}
@@ -238,6 +263,9 @@ def analyse(
             k1 = queries_for([1.0], [ideal(p)], 0.0, p, rel, 1000, runs=40)[1]
             k2 = queries_for(list(w), [ideal(x) for x in a], fixed, p, rel, 2000, runs=40)[1]
             row["kmax"][str(rel)] = [k1, k2]
+            if rbq is not None:
+                row["kmax"][str(rel)].append(queries_for(list(rbq[0]), [ideal(x) for x in rbq[1]], rbq[2], p, rel, 3000, runs=40)[1]
+                                             if len(rbq[0]) else 0)
     return row
 
 
@@ -367,6 +395,16 @@ def forty_targets(n: int, levels: list[dict], rain_limit: float = 0.0) -> dict[s
     return out
 
 
+def proven_ranges(S_max: int, n: int, size: int, G: np.ndarray, targets: dict, rain: Rain | None) -> tuple[np.ndarray, np.ndarray]:
+    """lo[S, target], hi[S, target]: lowest and highest value of every target given S shared
+    shocks, over every hit pattern S shocks of `size` countries can leave (quantum/rb_iqae)."""
+    from quantum.rb_iqae.rb_iqae import pattern_table  # rb_iqae imports this module
+
+    scale = np.array([t[2] or 1.0 for t in targets.values()])
+    _, lo, hi = pattern_table(S_max, n, G, targets, rain, size)
+    return lo * scale, hi * scale
+
+
 def rb_seconds(
     A: np.ndarray, mu: float, G: np.ndarray, tg: tuple, ref: list[dict], i: int, value: float, rel: float,
     rng: np.random.Generator, rain: Rain | None = None,
@@ -419,14 +457,15 @@ def forty_countries(
     base = brief_base(W, mean, square, yearly_tilt(A, mu, q, own, targets, rng, rain=rain))
     bx, by = sobol_curve(draw, dims, values, truth)
     pilot = 50 * int((~listed).sum())
+    lo, hi = proven_ranges(len(ref) - 1, n, size, G, targets, rain)
     rows = []
     for i, (nm, tg) in enumerate(targets.items()):
         row = analyse(nm, tg, W, mean[:, i], listed, {k: float(v[i]) for k, v in base.items()}, [bx, by[:, i]],
-                      float(W @ sd[:, i] / truth[i]), pilot, reps, 100 * i)
+                      float(W @ sd[:, i] / truth[i]), pilot, reps, 100 * i, lo=lo[:, i], hi=hi[:, i])
         row["rb_seconds"] = rb_seconds(A, mu, G, tg, ref, i, truth[i], 0.05, rng, rain)
         row["seconds"] = seconds_to(row, per_path, n, size, K, rain is not None)
         share = None if tg[1] is None or tg[0] not in ("tail", "stop") else tg[1] / (n * Q)  # T as a share of all sub-limits
-        row["strata"] = dict(S=[x["S"] for x in ref], W=W, a=mean[:, i], T=share)  # P(S) and E[target | S]
+        row["strata"] = dict(S=[x["S"] for x in ref], W=W, a=mean[:, i], T=share, listed=listed, scale=tg[2])  # P(S), E[target | S]
         rows.append(row)
     show("40 countries in groups of 5" + ("" if rain is None else ", earthquake + rain"), rows)
     print(f"  chance that all {n} are exhausted: {W @ np.array([_all_full(A, mu, G, x['S'], rng, rain) for x in ref]):.0e}")
@@ -437,10 +476,13 @@ def seconds_to(row: dict, per_path: float, n: int, size: int, K: int, rain: bool
     """Time to `rel` relative error per method: plain MC = paths x measured time per path;
     IQAE = queries x T gates per call of A (quantum.resources.t_count at that run's deepest
     power) / T_RATE; RB-MC = measured (rb_seconds)."""
-    q, (k_one, k_split) = row["queries"][str(rel)], row["kmax"][str(rel)]
+    q, (k_one, k_split) = row["queries"][str(rel)], row["kmax"][str(rel)][:2]
     one = q["IQAE one"] * t_count(n, size, K, k_one, rain=rain)[0] / T_RATE
     split = q["IQAE split"] * t_count(n, size, K, k_split, rain=rain)[0] / T_RATE
-    return dict(mc=per_path * row["base"]["Monte Carlo"] / rel**2, one=one, split=split, split100=split / 100, rb=row["rb_seconds"])
+    out = dict(mc=per_path * row["base"]["Monte Carlo"] / rel**2, one=one, split=split, split100=split / 100, rb=row["rb_seconds"])
+    if q.get("RB+IQAE") is not None and len(row["kmax"][str(rel)]) > 2:  # same circuits as split, other weights
+        out["rb_iqae"] = q["RB+IQAE"] * t_count(n, size, K, row["kmax"][str(rel)][2], rain=rain)[0] / T_RATE
+    return out
 
 
 def _all_full(A: np.ndarray, mu: float, G: np.ndarray, S: int, rng: np.random.Generator, rain: Rain | None = None) -> float:
@@ -461,18 +503,22 @@ def robust(
     _, mu, q, own, G = family(n, size, shared, r, TERM_YEARS)
     rain = rain_of(average_portfolio(terms, n)) if rain else None
     targets = forty_targets(n, [{k: v} for k, vs in GRID.items() for v in vs], 0.0 if rain is None else rain[2])
-    out = []
+    out, ranges = [], None
     for seed in range(seeds):
         A, rng = limits.groups("mixed", n, size, seed), np.random.default_rng(seed)
         ref = reference(A, mu, G, targets, rng, samples=20_000, rain=rain)
+        if ranges is None or len(ranges[0]) < len(ref):  # patterns do not depend on the layout
+            ranges = proven_ranges(len(ref) - 1, n, size, G, targets, rain)
         W, mean, square, sd = (np.array([x[k] for x in ref]) for k in ("weight", "mean", "square", "sd"))
         listed = np.array([x["listed"] for x in ref])
         truth = W @ mean
         base = brief_base(W, mean, square, yearly_tilt(A, mu, q, own, targets, rng, samples=8000, rain=rain))
         for i, (nm, tg) in enumerate(targets.items()):
             w, a, fixed, p = quantum_parts(W, mean[:, i] / tg[2], listed)
+            rw, ra, rf, _ = rb_iqae_parts(W, mean[:, i] / tg[2], ranges[0][: len(ref), i] / tg[2], ranges[1][: len(ref), i] / tg[2], listed)
             out.append(dict(seed=seed, target=nm, kind=tg[0], x=tg[1], value=float(truth[i]), base={k: float(v[i]) for k, v in base.items()},
-                            sd=float(W @ sd[:, i] / truth[i]), pilot=50 * int((~listed).sum()), split=iqae_curve(w, a, fixed, p, reps, 1000 * seed + i)))
+                            sd=float(W @ sd[:, i] / truth[i]), pilot=50 * int((~listed).sum()), split=iqae_curve(w, a, fixed, p, reps, 1000 * seed + i),
+                            rb_iqae=iqae_curve(rw, ra, rf, p, reps, 1000 * seed + i + 500)))
         print(f"  layout {seed + 1} of {seeds} done", flush=True)
     return out
 

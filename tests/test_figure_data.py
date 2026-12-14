@@ -58,12 +58,14 @@ def test_seconds_to_and_adb_rows(tmp_path):
 def fake_row(kind, value, seed=0, T=None, level=0):
     """A row shaped like all_cases.analyse output (plus forty's extras), synthetic numbers."""
     q = {rel: {"Monte Carlo": 1e6, "Sobol": 1e5, "stratified": 5e5, "importance": 2e5, "IQAE one": 4e4,
-               "IQAE split": 1e4 * (1 + level), "RB-MC": 2e4} for rel in ("0.05", "0.01", "0.001")}
+               "IQAE split": 1e4 * (1 + level), "RB-MC": 2e4, "RB+IQAE": 3e3} for rel in ("0.05", "0.01", "0.001")}
     return dict(kind=kind, target=f"{kind}{level}", x=None if T is None else T * 160, value=value, seed=seed, queries=q,
+                scale=1.0 if kind in ("pay", "tail", "full") else 1e9, rb_iqae=[[1e3, 1e5], [0.2, 0.002]],
                 base={"Monte Carlo": 1e3, "stratified": 5e2, "importance": 2e2}, sobol=[[1e3, 1e4], [0.1, 0.05]],
                 one=[[1e3, 1e5], [0.5, 0.005]], split=[[1e3, 1e5], [0.3, 0.003]], sd=0.5, pilot=500,
                 kmax={"0.05": [400, 40], "0.01": [2000, 200]},
-                strata=dict(S=list(range(12)), W=[0.5 ** s for s in range(12)], a=[min(1.0, 1e-6 * 4.0 ** s) for s in range(12)], T=T))
+                strata=dict(S=list(range(12)), W=[0.5 ** s for s in range(12)], a=[min(1.0, 1e-6 * 4.0 ** s) for s in range(12)], T=T,
+                            listed=[s < 2 for s in range(12)], scale=1.0))
 
 
 def test_shock_split_and_regime_draw(tmp_path):
@@ -85,7 +87,8 @@ def test_shock_split_and_regime_draw(tmp_path):
     assert set(data["hard"]) == {"0.3|loss > T", "0.4|loss > T", "0.5|loss > T"}
     assert len(data["regime"]["cross"]["full"]["med"]) == 8 and len(data["regime"]["gain"]) == 5
     assert data["regime"]["best"][0][1] == ["Q", "Q"]  # RB-MC 2e4 queries vs IQAE split 1e4: ratio 2
-    for draw in (figures.fig_split, figures.fig_regime):
+    assert "fig14_complexity" not in figures.missing(data)
+    for draw in (figures.fig_split, figures.fig_regime, figures.fig_complexity):
         figures.style()
         draw(data)
 
@@ -103,3 +106,21 @@ def test_border_bisection_on_a_toy_solver():
     finally:
         limits._finishes = saved
     assert abs(b[0][1] - 4.0) < 0.01 and abs(b[1][1] - 2.0) < 0.01
+
+
+def test_benchmark_table(tmp_path):
+    from analysis.compare import benchmark
+
+    small = [fake_row(k, 0.01) for k in ("pay", "tail")]
+    small[0]["queries"] = {rel: dict(q, **{"RB-MC": None, "RB+IQAE": None}) for rel, q in small[0]["queries"].items()}  # all exact
+    (tmp_path / "all_cases_five.json").write_text(json.dumps(small))
+    (tmp_path / "all_cases_robust.json").write_text(json.dumps([fake_row("tail", 1e-3, seed=3)]))
+    rows = benchmark.run(None, tmp_path)
+    five = [r for r in rows if r["portfolio"].startswith("Central") and r["rel"] == 0.01]
+    assert five[0]["best_classical"] == "exact"
+    t = five[1]  # brief best: Sobol 1e5; RB-MC 2e4; quantum best: RB+IQAE 3e3
+    assert (t["best_classical"], t["best_quantum"]) == ("RB-MC", "RB+IQAE")
+    assert t["gain_vs_brief"] == 1e5 / 3e3 and t["gain_vs_rbmc"] == 2e4 / 3e3
+    lay = [r for r in rows if "layout 3" in r["portfolio"] and r["rel"] == 0.01][0]
+    assert lay["RB-MC"] == (0.5 / 0.01) ** 2 + 500 and lay["RB+IQAE"] is not None
+    assert (tmp_path / "benchmark.csv").read_text().count("\n") == len(rows) + 1

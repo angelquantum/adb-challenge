@@ -34,6 +34,7 @@ STEPS: list[tuple[str, Callable[[argparse.Namespace], dict]]] = [
     ("compare.corner", lambda a: dict(seed=a.seed)),
     ("compare.queries_adb", lambda a: dict(seed=a.seed)),    # needs qjlb
     ("compare.all_cases", lambda a: {}),                     # needs model_a_pairs.npz
+    ("compare.benchmark", lambda a: {}),                     # every method x portfolio x target x accuracy
     ("quantum.rb_iqae.rb_iqae", lambda a: {}),               # regions part takes ~10 min
     ("quantum.monolithic.circuit_small", lambda a: {}),      # needs pennylane
     ("quantum.stratified.circuit_strata", lambda a: {}),
