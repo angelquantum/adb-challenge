@@ -113,12 +113,12 @@ def run(
     years = TERM_YEARS
     terms = json.loads((data_dir / "adb_terms.json").read_text())
     r = contract_rates(terms, ["average"])[0] * f
-    rain = rain_of(average_portfolio(terms, n)) if with_rain else None  # the same for every n
+    rain_for = lambda k: rain_of(average_portfolio(terms, k)) if with_rain else None  # one entry per country
 
     # smart MC against the exact solver on a smaller portfolio, 10 repeats
     nc = 14
     _, mu, q, own, G = family(nc, w, share, r, years)
-    A = limits.groups("mixed", nc, w, seed)
+    A, rain = limits.groups("mixed", nc, w, seed), rain_for(nc)
     saved = limits.DELTA, limits.MAX_STATES
     try:  # a tighter exact solver for this check only; later steps get the defaults back
         limits.DELTA, limits.MAX_STATES = 1e-10, 1_000_000
@@ -133,7 +133,7 @@ def run(
         print(f"  T = {frac:.0%}: exact {p:.3e}, smart MC mean {e.mean():.3e}, relative RMSE {np.sqrt(np.mean((e / p - 1) ** 2)):.1%}")
 
     _, mu, q, own, G = family(n, w, share, r, years)
-    A = limits.groups("mixed", n, w, seed)
+    A, rain = limits.groups("mixed", n, w, seed), rain_for(n)
     K = len(A)
     per_path = plain_mc_speed(A, mu, q, own, years, np.random.default_rng(seed), rain=rain)
     print(f"\nn = {n}, groups of {w}, f = {f:g}, s = {share}; {REL:.0%} relative error; seconds")
