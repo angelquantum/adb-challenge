@@ -6,6 +6,6 @@ Pipeline (each arrow = "imports from / reads the output of"):
   compare/    corner, queries_adb -> all_cases              Responsibility: classical samplers vs (stratified) IQAE
   engine.py   portfolio file -> picks exact / RB-MC / IQAE  Responsibility: uses model/, compare/ and quantum/
   portfolios/ input files for engine.py
-  figures.py  out/figure_data.json -> report PDFs (fig1..fig13)
+  figure_data.py, figures.py   step outputs -> out/figure_data.json -> report PDFs (fig1..fig13)
 Quantum algorithms (stratified IQAE, RB-IQAE, circuits) live in the top-level quantum package.
 """

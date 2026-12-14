@@ -2,8 +2,9 @@
 
     python -m analysis --data-dir <harness>/data --steps figures
 
-Reads <out>/figure_data.json (collected from the step outputs; no step writes it yet) and
-writes <out>/figures/*.pdf. Width 6.5 in (A4 text width), text 7 to 9 pt.
+Reads <out>/figure_data.json (written by the figure_data step from the other steps' outputs)
+and writes <out>/figures/*.pdf; a figure whose data is missing is skipped (NEEDS).
+Width 6.5 in (A4 text width), text 7 to 9 pt.
 """
 
 import json
@@ -705,18 +706,56 @@ FIGURES = {
     "fig11_method_map": fig_regime, "fig12_scaling": fig_scaling, "fig13_loader_circuit": fig_loader,
 }
 
+# data each figure reads: "a.b" = key b inside key a; "a.b.0.c" = field c of the first row of a.b
+NEEDS = {
+    "fig2_dependence": ["wb.seismic"],
+    "fig3_calibration": ["pairs", "model_a_pairs", "model_a_classes"],
+    "fig4_overlap": ["overlap", "overlap_exact"],
+    "fig5_exact_limits": ["limits"],
+    "fig6_shock_split": ["hard", "strat_iqae"],
+    "fig7_circuit_check": ["grover"],
+    "fig8_queries_all": ["cases.adb", "cases.five", "cases.forty"],
+    "fig9_queries_40countries": ["cases.forty"],
+    "fig10_runtime": ["cases.forty.0.seconds"],
+    "fig11_method_map": ["regime"],
+    "fig12_scaling": ["robust7", "cases.forty"],
+}
+
+
+def has(D, path: str) -> bool:
+    """Is the data at this NEEDS path present?"""
+    for part in path.split("."):
+        if isinstance(D, list):
+            if not part.isdigit() or int(part) >= len(D):
+                return False
+            D = D[int(part)]
+        elif isinstance(D, dict) and part in D:
+            D = D[part]
+        else:
+            return False
+    return True
+
+
+def missing(D: dict) -> dict[str, list[str]]:
+    """Figures that cannot be drawn from D, and the data each lacks."""
+    out = {name: [p for p in paths if not has(D, p)] for name, paths in NEEDS.items()}
+    return {k: v for k, v in out.items() if v}
 
 
 def run(data_dir: Path, out: Path) -> None:
-    """Draw every figure from <out>/figure_data.json into <out>/figures/."""
+    """Draw every figure figure_data.json has the data for into <out>/figures/."""
     path = out / "figure_data.json"
     if not path.exists():
-        print(f"  {path} not found: no step writes it yet, figures skipped")
+        print(f"  {path} not found: run the figure_data step first")
         return
     style()
     data = json.loads(path.read_text())
+    skip = missing(data)
     (out / "figures").mkdir(exist_ok=True)
     for name, draw in FIGURES.items():
+        if name in skip:
+            print(f"  skipped {name}: needs {', '.join(skip[name])}")
+            continue
         fig = draw(data)
         fig.savefig(out / "figures" / f"{name}.pdf")
         plt.close(fig)
