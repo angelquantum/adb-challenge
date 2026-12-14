@@ -61,28 +61,25 @@ def split_cases(model: BondModel) -> tuple[np.ndarray, np.ndarray]:
 
 
 # ---------------------------------------------------------------- baselines
-def baseline_budget(
-    model: BondModel, exact: np.ndarray, rels: list[float], reps: int = 200, big: int = 2**21
-) -> dict[str, np.ndarray]:
-    """Queries [rel, target] per sampler. Unbiased samplers: from the variance of one large
-    run (error ~ 1/sqrt(budget)). Sobol is not 1/sqrt: measured at growing budgets instead."""
+def sampler_curves(
+    model: BondModel, exact: np.ndarray, reps: int = 200, big: int = 2**21
+) -> tuple[dict[str, np.ndarray], np.ndarray, np.ndarray]:
+    """The organisers' samplers. Unbiased ones: relative variance of one path per target (=
+    queries for a relative error of 1), from one large run. Sobol is not 1/sqrt: its relative
+    RMSE is measured at growing budgets. Returns the variances, Sobol budgets, rmse[budget, target]."""
     from qjlb.bond import BOND_METHODS
 
-    out = {}
-    for m in BASELINES:
-        if m != "qmc":
-            r = BOND_METHODS[m](model, big, 12345)["estimates"]
-            se = np.array([v["standard_error"] for v in r.values()])
-            out[m] = np.array([(se * np.sqrt(big) / (rel * exact)) ** 2 for rel in rels])
-            continue
-        budgets = 2 ** np.arange(6, 18)
-        rmse = []
-        for b in budgets:
-            n = reps if b < 2**14 else 60  # fewer repeats for the large budgets
-            e = np.array([[v["estimate"] for v in BOND_METHODS[m](model, int(b), i)["estimates"].values()] for i in range(n)])
-            rmse.append(np.sqrt(np.mean((e / exact - 1) ** 2, axis=0)))
-        out[m] = np.array([[budget_for(budgets, np.array(rmse)[:, t], rel) for t in range(5)] for rel in rels])
-    return out
+    var1 = {}
+    for m in ("mc", "stratified", "importance"):
+        r = BOND_METHODS[m](model, big, 12345)["estimates"]
+        se = np.array([v["standard_error"] for v in r.values()])
+        var1[m] = (se * np.sqrt(big) / exact) ** 2
+    budgets, rmse = 2 ** np.arange(6, 18), []
+    for b in budgets:
+        n = reps if b < 2**14 else 60  # fewer repeats for the large budgets
+        e = np.array([[v["estimate"] for v in BOND_METHODS["qmc"](model, int(b), i)["estimates"].values()] for i in range(n)])
+        rmse.append(np.sqrt(np.mean((e / exact - 1) ** 2, axis=0)))
+    return var1, budgets, np.array(rmse)
 
 
 def budget_for(budgets: np.ndarray, rmse: np.ndarray, rel: float) -> float:
@@ -135,21 +132,13 @@ def estimates_by_budget(
         used += cost
 
 
-def quantum_budget(
-    weights: np.ndarray, amps: np.ndarray, fixed: float, truth: float, rels: list[float], reps: int, seed: int
-) -> np.ndarray:
-    """Queries stratified IQAE needs for each relative error, from reps runs."""
-    budgets = np.unique((2 ** np.arange(10, 22.01, 0.5)).astype(int))
-    e = np.array([estimates_by_budget(weights, amps, fixed, budgets, np.random.default_rng(seed + i)) for i in range(reps)])
-    rmse = np.sqrt(np.mean((e[:, :, 0] / truth - 1) ** 2, axis=0))
-    spent = np.maximum(e[:, :, 1].mean(axis=0), 1.0)
-    return np.array([budget_for(spent, rmse, rel) for rel in rels])
-
-
 # ---------------------------------------------------------------- run
-def run_scenario(path: Path, rels: list[float], reps: int, seed: int) -> list[dict]:
-    """All methods on one ADB scenario file; prints one table per accuracy."""
+def run_scenario(path: Path, rels: list[float], reps: int, seed: int) -> tuple[list[dict], list[dict]]:
+    """All methods on one ADB scenario file; prints one table per accuracy. Returns the table
+    rows and, per target, the full comparison row of all_cases.analyse (curves for the figures)."""
     from qjlb.bond import BOND_METHODS, BondModel
+
+    from analysis.compare.all_cases import analyse  # all_cases imports this module
 
     model = BondModel.load(path)
     exact = np.array([v["estimate"] for v in BOND_METHODS["exact"](model)["estimates"].values()])
@@ -158,28 +147,28 @@ def run_scenario(path: Path, rels: list[float], reps: int, seed: int) -> list[di
     scale = np.array([model.principal.sum(), 1, 1, model.principal.sum() - model.threshold, 1])
     gap = np.abs(w @ vals / exact - 1).max()
     print(f"\n{path.stem}: check: split reproduces the exact values, largest gap {gap:.1e} -> {'pass' if gap < 1e-9 else 'FAIL'}", flush=True)
-    base = baseline_budget(model, exact, rels)
-    today, split = np.empty((len(rels), 5)), np.empty((len(rels), 5))
-    for t in range(5):
-        p = exact[t] / scale[t]
-        today[:, t] = quantum_budget([1.0], [p], 0.0, p, rels, reps, seed)
-        amps = np.clip(vals[:, t] / scale[t], 0, 1)
-        sure = amps >= 1 - 1e-12  # certain cases need no queries
-        keep = ~sure & (amps > 0) & (w > 1e-4 * p)  # the rest is too unlikely to matter
-        split[:, t] = quantum_budget(w[keep], amps[keep], w[sure].sum(), p, rels, reps, seed + 10_000)
+    var1, sb, srmse = sampler_curves(model, exact)
+    cases = []
+    for t, (nm, kind) in enumerate(zip(SHORT, ("loss", "pay", "tail", "stop", "full"))):
+        sure = vals[:, t] / scale[t] >= 1 - 1e-12  # certain cases: known, no queries
+        x = float(model.threshold) if kind in ("tail", "stop") else None  # USD here, quarters in all_cases
+        cases.append(analyse(nm, (kind, x, scale[t]), w, vals[:, t], sure, {NAME[m]: float(v[t]) for m, v in var1.items()},
+                             [sb, srmse[:, t]], None, 0, reps, seed + 100 * t))
     rows = []
-    for i, rel in enumerate(rels):
+    for rel in rels:
         print(f"queries for {rel:.0%} relative error")
         print(f"  {'target':>14} {'exact':>10} " + " ".join(f"{NAME[m]:>11}" for m in BASELINES)
               + f" {'IQAE today':>11} {'IQAE split':>11} {'best classical':>14} {'ratio today':>11} {'ratio split':>11}")
         for t, nm in enumerate(SHORT):
-            b = [base[m][i, t] for m in BASELINES]
+            b = [var1[m][t] / rel**2 if m != "qmc" else budget_for(sb, srmse[:, t], rel) for m in BASELINES]
+            q = cases[t]["queries"][str(rel)]
+            today, split = q["IQAE one"], q["IQAE split"]
             j = int(np.argmin(b))
             print(f"  {nm:>14} {exact[t]:>10.3g} " + " ".join(f"{x:>11.3g}" for x in b)
-                  + f" {today[i, t]:>11.3g} {split[i, t]:>11.3g} {NAME[BASELINES[j]]:>14} {b[j] / today[i, t]:>10.2f}x {b[j] / split[i, t]:>10.2f}x")
+                  + f" {today:>11.3g} {split:>11.3g} {NAME[BASELINES[j]]:>14} {b[j] / today:>10.2f}x {b[j] / split:>10.2f}x")
             rows.append(dict(scenario=path.stem, rel=rel, target=nm, exact=exact[t], **{m: x for m, x in zip(BASELINES, b)},
-                             iqae_today=today[i, t], iqae_split=split[i, t]))
-    return rows
+                             iqae_today=today, iqae_split=split))
+    return rows, cases
 
 
 def run(
@@ -187,10 +176,15 @@ def run(
     seed: int = 0,
 ) -> list[dict]:
     """run_scenario for each ADB scenario (default: <harness>/scenarios/adb-base.json, next to
-    data_dir); write queries_adb.json."""
+    data_dir); write queries_adb.json and queries_adb_cases.json."""
     out.mkdir(parents=True, exist_ok=True)
     scenarios = scenarios or [data_dir.parent / "scenarios" / "adb-base.json"]
-    rows = [x for s in scenarios for x in run_scenario(s, rels, reps, seed)]
+    rows, cases = [], {}
+    for path in scenarios:
+        r, cases[path.stem] = run_scenario(path, rels, reps, seed)
+        rows += r
+    to_list = lambda o: o.tolist() if isinstance(o, np.ndarray) else float(o)  # json can't write arrays
     (out / "queries_adb.json").write_text(json.dumps(rows, indent=2, default=float))
-    print(f"\nwrote {out}/queries_adb.json")
+    (out / "queries_adb_cases.json").write_text(json.dumps(cases, default=to_list))
+    print(f"\nwrote {out}/queries_adb.json and queries_adb_cases.json (all_cases rows, for the figures)")
     return rows

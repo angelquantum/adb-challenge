@@ -40,3 +40,16 @@ def test_wb_figure_summary_on_a_tiny_catalogue():
     lam = np.array([0.75, 0.25, 0.25, 0.5])
     assert d["rho"][0][3] == np.float64(0.5 / np.sqrt(lam[0] * lam[3]))
     assert d["fade"]["KGZ–UZB"][0][-1] == 0.0  # at 400m only the KGZ+KAZ row still hits KGZ
+
+
+def test_seconds_to_and_adb_rows(tmp_path):
+    from analysis.compare import all_cases as ac
+    from quantum.resources import t_count
+
+    row = dict(queries={"0.05": {"IQAE one": 1e4, "IQAE split": 2e3}}, kmax={"0.05": [100, 10]},
+               base={"Monte Carlo": 4.0}, rb_seconds=0.3)
+    s = ac.seconds_to(row, 1e-6, 40, 5, 40, rain=True)
+    assert s["mc"] == 1e-6 * 4.0 / 0.05**2 and s["rb"] == 0.3
+    assert s["split"] == 2e3 * t_count(40, 5, 40, 10, rain=True)[0] / ac.T_RATE and s["split100"] == s["split"] / 100
+    (tmp_path / "queries_adb_cases.json").write_text(json.dumps({"adb-base": [{"kind": "loss"}]}))
+    assert figure_data.collect(tmp_path)["cases"]["adb"] == [{"kind": "loss"}]

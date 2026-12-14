@@ -45,6 +45,8 @@ def collect(out: Path) -> dict:
         if (v := _read(out, key)) is not None:
             data[key] = v
     cases = {part: v for part in ("five", "forty") if (v := _read(out, f"all_cases_{part}")) is not None}
+    if (v := _read(out, "queries_adb_cases")) is not None and v:
+        cases["adb"] = v.get("adb-base", next(iter(v.values())))  # the base scenario, else the first
     if cases:
         data["cases"] = cases
     if (v := _read(out, "all_cases_robust")) is not None:

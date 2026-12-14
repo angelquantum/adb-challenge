@@ -37,11 +37,13 @@ from analysis.model.model_a import (
 )
 from analysis.model.overlap import family, landings, loss_pmf, max_shocks
 from quantum.portfolio import rain_of
+from quantum.resources import t_count
 from quantum.stratified.iqae import ideal, queries_for
 
 RELS = [0.05, 0.01, 0.001]
 UNIT = SUBLIMIT_USD / Q
 BUDGETS = np.unique((2 ** np.arange(8, 22.01, 0.5)).astype(int))
+T_RATE = 1e6  # logical T gates per second (as corner.py); "split100" = 100 times faster
 
 # 40 countries: three levels of rarity, about 1 in 2-4 thousand, 100 thousand, 15 million.
 # T = loss threshold share, pay / full = "at least this many countries pay / are exhausted".
@@ -407,7 +409,9 @@ def forty_countries(
         return x, None if rain is None else (u[:, K + n, None] < rain[0][1]) | (u[:, K + n + 1 :] < rain[1])
 
     dims, values = K + n + (0 if rain is None else n + 1), path_values(targets, 0.0 if rain is None else rain[2])
+    t0 = time.perf_counter()
     x = np.concatenate([values(*draw(np.random.default_rng(9000 + i).random((20_000, dims)))) for i in range(50)])
+    per_path = (time.perf_counter() - t0) / len(x)  # seconds per plain-MC path, all targets
     z = (x.mean(axis=0) - truth) / np.sqrt((W @ square - truth**2) / len(x))
     seen = truth / np.array([t[2] for t in targets.values()]) > 1e-4
     print(f"check: 40 countries against {len(x):,} plain paths: largest |z| = {np.abs(z[seen]).max():.1f} over {seen.sum()} targets "
@@ -420,10 +424,21 @@ def forty_countries(
         row = analyse(nm, tg, W, mean[:, i], listed, {k: float(v[i]) for k, v in base.items()}, [bx, by[:, i]],
                       float(W @ sd[:, i] / truth[i]), pilot, reps, 100 * i)
         row["rb_seconds"] = rb_seconds(A, mu, G, tg, ref, i, truth[i], 0.05, rng, rain)
+        row["seconds"] = seconds_to(row, per_path, n, size, K, rain is not None)
         rows.append(row)
     show("40 countries in groups of 5" + ("" if rain is None else ", earthquake + rain"), rows)
     print(f"  chance that all {n} are exhausted: {W @ np.array([_all_full(A, mu, G, x['S'], rng, rain) for x in ref]):.0e}")
     return rows
+
+
+def seconds_to(row: dict, per_path: float, n: int, size: int, K: int, rain: bool, rel: float = 0.05) -> dict[str, float]:
+    """Time to `rel` relative error per method: plain MC = paths x measured time per path;
+    IQAE = queries x T gates per call of A (quantum.resources.t_count at that run's deepest
+    power) / T_RATE; RB-MC = measured (rb_seconds)."""
+    q, (k_one, k_split) = row["queries"][str(rel)], row["kmax"][str(rel)]
+    one = q["IQAE one"] * t_count(n, size, K, k_one, rain=rain)[0] / T_RATE
+    split = q["IQAE split"] * t_count(n, size, K, k_split, rain=rain)[0] / T_RATE
+    return dict(mc=per_path * row["base"]["Monte Carlo"] / rel**2, one=one, split=split, split100=split / 100, rb=row["rb_seconds"])
 
 
 def _all_full(A: np.ndarray, mu: float, G: np.ndarray, S: int, rng: np.random.Generator, rain: Rain | None = None) -> float:
