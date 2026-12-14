@@ -1,5 +1,5 @@
 # AngelQ-ADB Quantum Challenge Submission — Efficient Quantum Amplitude Estimation for Joint Catastrophe-Bond Risk
-This Phase 1 prototype reproduces Table 5 of the challenge brief for the two-country portfolio. It compares exact classical computation, four classical samplers, and noiseless IQAE simulations. The experiments extend the portfolio to 3, 5, and 10 countries by alternating Kyrgyz-like and Tajik-like parameters. The exact solver and the circuits both use conditional independence given shared earthquake and rainfall events.
+Phase 1 (the sections up to *Regenerate the plots*) reproduces Table 5 of the challenge brief for the two-country portfolio. It compares exact classical computation, four classical samplers, and noiseless IQAE simulations. The experiments extend the portfolio to 3, 5, and 10 countries by alternating Kyrgyz-like and Tajik-like parameters. The exact solver and the circuits both use conditional independence given shared earthquake and rainfall events.
 
 ## Setup
 
@@ -57,6 +57,22 @@ python -m benchmarks.exact_scaling
 Omit `--quick` for the full benchmark with more replications. The first command prints benchmark progress and saves nine PNGs comparing estimation accuracy, circuit costs, and runtimes. The second prints solver timings and rare-event costs, and saves `exact_scaling.png` and `exhaustion_cost.png`. All plots go to [results/figures](results/figures/). Start with [accuracy by computational work](results/figures/iqae_accuracy.png), [IQAE cost advantage](results/figures/iqae_advantage.png), [distributed runtime](results/figures/distributed_runtime.png), and [exact solver scaling](results/figures/exact_scaling.png).
 
 The five targets are expected loss, the probability all bonds pay, the probability loss exceeds the threshold, expected excess loss above the threshold (stop-loss), and the probability all bonds are exhausted. The advantage plot divides classical paths by IQAE oracle calls at the same relative RMSE. The runtime plots give a separate comparison in seconds, using modeled quantum runtimes.
+
+## Phase 2: many countries, every method
+
+Phase 2 scales the problem from 2 to 40 countries, with earthquakes and rain everywhere. It does two things:
+
+- benchmarks eight methods on every portfolio and target: the brief's four samplers, Rao–Blackwell MC, IQAE with one circuit, IQAE split by shared shocks, and RB+IQAE;
+- adds a risk engine that picks the cheapest method for each target.
+
+```bash
+H=../adb-challenge-quantum-joint-loss-scenario-public-main   # the organisers' repository
+python -m analysis --data-dir $H/data                        # the whole pipeline (some steps are slow)
+python -m analysis --data-dir $H/data --steps engine         # the risk engine only
+python -m analysis --data-dir $H/data --steps compare.benchmark figure_data figures   # table and figures from existing outputs
+```
+
+Outputs go to `out/`: the benchmark is `out/benchmark.csv` and the figures are in `out/figures/`. [analysis/README.md](analysis/README.md) lists every step and what it reads and writes, which steps are slow, the methods, the engine, and the step each figure comes from.
 
 ## AI use
 
