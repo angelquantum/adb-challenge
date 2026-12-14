@@ -24,7 +24,7 @@ from analysis.model.model_a import TERM_YEARS, Q, Rain, average_portfolio, contr
 from analysis.model.overlap import family, max_shocks
 from quantum.portfolio import rain_of
 from quantum.resources import t_count
-from quantum.stratified.iqae import Iqae, ideal
+from quantum.stratified.iqae import ideal, one_case
 
 REL = 0.05  # relative error wanted
 T_RATES = (1e6, 1e8)  # logical T gates per second
@@ -86,7 +86,7 @@ def plain_mc_speed(
 def iqae(p: float, eps_rel: float, rng: np.random.Generator) -> tuple[float, int, int]:
     """IQAE on ideal statistics until the interval half-width is eps_rel * estimate.
     Returns estimate, calls of A or A-dagger, largest Grover power."""
-    r = Iqae(ideal(p))
+    r = one_case(ideal(p))
     while r.half > eps_rel * r.mid:
         r.step(rng)
     return r.mid, r.calls, r.k

@@ -5,7 +5,7 @@ import pytest
 from classical import SCENARIOS
 from classical import exact_targets as brief_exact
 from quantum.baselines import METHODS, estimate
-from quantum.iqae import GroverModel, clopper_pearson, hit_probability, iqae
+from quantum.iqae import GroverModel, Iqae, clopper_pearson, hit_probability, iqae
 from quantum.portfolio import (
     TARGETS,
     TO_BRIEF,
@@ -125,3 +125,16 @@ def test_end_to_end_iqae_on_pennylane(device):
     sampler = CircuitSampler(oracle(m, "all_pay", "lookup"), mode="shots", device=device)
     r = iqae(sampler, 0.1 * a, alpha=0.05, rng=1)
     assert r.ci[0] <= a <= r.ci[1]
+
+
+@pytest.mark.parametrize("a", [1e-4, 0.03, 0.4])
+def test_round_at_a_time_reproduces_iqae(a):
+    """The stratified code steps quantum.iqae.Iqae itself; the same rounds give iqae()'s result."""
+    eps, alpha, shots = 0.05 * a, 0.05, 100
+    res = iqae(GroverModel(a), eps, alpha=alpha, shots=shots, rng=7)
+    T = max(1, int(np.ceil(np.log2(np.pi / (8 * eps)))))
+    r, rng = Iqae(GroverModel(a), alpha / T, shots), np.random.default_rng(7)
+    while r.half > eps and r.missed is None:
+        r.step(rng)
+    assert (r.calls, tuple(r.powers)) == (res.queries, res.powers)
+    assert (np.sin(r.lo) ** 2, np.sin(r.hi) ** 2) == res.ci

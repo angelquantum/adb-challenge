@@ -23,7 +23,8 @@ from analysis.model.model_a import Q, cap_conv, powers, stream_pmf
 
 if TYPE_CHECKING:  # qjlb is imported only where it is used, so other steps run without it
     from qjlb.bond import BondModel
-from quantum.stratified.iqae import SHOTS, Iqae, ideal
+from quantum.iqae import Iqae
+from quantum.stratified.iqae import SHOTS, ideal, one_case
 
 SHORT = ["expected loss", "both pay", "loss > T", "stop-loss", "both exhausted"]
 BASELINES = ("mc", "qmc", "stratified", "importance")
@@ -120,7 +121,7 @@ def estimates_by_budget(
 ) -> list[tuple[float, int]]:
     """One adaptive run of stratified IQAE (cases weights, amplitudes amps, known part fixed):
     (estimate, queries actually spent) each time the next budget would be exceeded."""
-    runs = [Iqae(ideal(a)) for a in amps]
+    runs = [one_case(ideal(a)) for a in amps]
     w, out, used = np.asarray(weights), [], 0
     while True:
         gain = [x * r.half / (2 * r.next_k() + 1) for x, r in zip(w, runs)]

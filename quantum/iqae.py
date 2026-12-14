@@ -10,7 +10,11 @@ when the interval for a has half-width <= epsilon, which gives a rigorous 1 - al
 The algorithm only sees hit counts, so the backend is pluggable (a Sampler):
 
     GroverModel(a)             exact statistics of the ideal circuit ("oracle level")
+    from_prob(prob)            any P(hit | k), e.g. from a simulated circuit
     circuits.CircuitSampler    PennyLane circuits on a noiseless qubit simulator
+
+Iqae runs one round at a time (stratified IQAE picks which case gets the next round);
+iqae() runs it to the end. This is the only IQAE in the repository.
 
 Cost accounting: a round at Grover power k with N shots costs N (2k + 1) oracle calls
 (applications of A or A^dagger). k_max, the deepest circuit, sets the coherence requirement.
@@ -45,6 +49,11 @@ class GroverModel:
         return int(rng.binomial(shots, hit_probability(theta, k)))
 
 
+def from_prob(prob) -> Sampler:
+    """Sampler drawing hits from prob(k) = P(objective = 1) after Q^k A."""
+    return lambda k, shots, rng: int(rng.binomial(shots, min(max(float(prob(k)), 0.0), 1.0)))
+
+
 @dataclass(frozen=True)
 class IQAEResult:
     estimate: float
@@ -66,7 +75,7 @@ def clopper_pearson(hits: int, n: int, alpha: float) -> tuple[float, float]:
 
 
 def _next_power(k: int, th_lo: float, th_hi: float, up: bool, min_ratio: float = 2.0,
-                chunk: int = 4096):
+                chunk: int = 4096, k_cap: float = np.inf):
     """Largest K = 4k' + 2 in [min_ratio (4k + 2), pi / width] with [K th_lo, K th_hi] inside one
     half-period [m pi, (m + 1) pi]; "up" when m is even.
 
@@ -77,7 +86,7 @@ def _next_power(k: int, th_lo: float, th_hi: float, up: bool, min_ratio: float =
     """
     w = th_hi - th_lo
     K_min = min_ratio * (4 * k + 2)
-    K_max = np.floor(np.pi / max(w, 1e-300))
+    K_max = min(np.floor(np.pi / max(w, 1e-300)), 4 * k_cap + 2)
     if K_max < K_min:
         return k, up
     m_hi = 0 if th_lo <= 0 else int(np.floor(min(K_max * th_lo / np.pi, th_lo / w)))
@@ -94,6 +103,58 @@ def _next_power(k: int, th_lo: float, th_hi: float, up: bool, min_ratio: float =
     return k, up
 
 
+class Iqae:
+    """IQAE one round at a time. alpha_round = chance that one round's Clopper-Pearson
+    interval misses (iqae() uses alpha / T); max_k caps the Grover power.
+    [lo, hi] = interval for theta; pool[k] = (hits, shots) at power k; calls = queries."""
+
+    def __init__(self, sampler: Sampler, alpha_round: float, shots: int = 100, min_ratio: float = 2.0,
+                 max_k: float = np.inf) -> None:
+        self.sampler, self.alpha, self.shots, self.min_ratio, self.max_k = sampler, alpha_round, shots, min_ratio, max_k
+        self.lo, self.hi, self.k, self.up = 0.0, np.pi / 2, 0, True
+        self.pool: dict[int, tuple[int, int]] = {}
+        self.calls = self.n_shots = 0
+        self.powers: list[int] = []
+        self.missed = None  # theta where a round's interval missed the current one (probability <= alpha_round)
+
+    @property
+    def mid(self) -> float:
+        """Middle of the interval for a."""
+        return (np.sin(self.lo) ** 2 + np.sin(self.hi) ** 2) / 2
+
+    @property
+    def half(self) -> float:
+        """Half-width of the interval for a."""
+        return (np.sin(self.hi) ** 2 - np.sin(self.lo) ** 2) / 2
+
+    def next_k(self) -> int:
+        """Grover power of the next round."""
+        return _next_power(self.k, self.lo, self.hi, self.up, self.min_ratio, k_cap=self.max_k)[0]
+
+    def step(self, rng: np.random.Generator) -> None:
+        """One round: `shots` measurements at the next power, then narrow [lo, hi]. A missed
+        interval leaves [lo, hi] unchanged and sets `missed` to the middle of the crossed bounds."""
+        k, up = _next_power(self.k, self.lo, self.hi, self.up, self.min_ratio, k_cap=self.max_k)
+        self.k, self.up, K = k, up, 4 * k + 2
+        h = self.sampler(k, self.shots, rng)
+        self.powers.append(k)
+        self.calls += self.shots * (2 * k + 1)
+        self.n_shots += self.shots
+        H, N = self.pool.get(k, (0, 0))
+        self.pool[k] = (H + h, N + self.shots)
+        a_lo, a_hi = clopper_pearson(H + h, N + self.shots, self.alpha)
+        if up:
+            phi_lo, phi_hi = np.arccos(1 - 2 * a_lo), np.arccos(1 - 2 * a_hi)
+        else:
+            phi_lo, phi_hi = 2 * np.pi - np.arccos(1 - 2 * a_hi), 2 * np.pi - np.arccos(1 - 2 * a_lo)
+        base = 2 * np.pi * np.floor(K * self.lo / (2 * np.pi))
+        lo, hi = max(self.lo, (base + phi_lo) / K), min(self.hi, (base + phi_hi) / K)
+        if lo > hi:
+            self.missed = 0.5 * (lo + hi)
+        else:
+            self.lo, self.hi = lo, hi
+
+
 def iqae(sampler: Sampler, epsilon: float, alpha: float = 0.05, shots: int = 100,
          rng: np.random.Generator | int | None = None, min_ratio: float = 2.0,
          max_rounds: int = 10_000) -> IQAEResult:
@@ -102,32 +163,13 @@ def iqae(sampler: Sampler, epsilon: float, alpha: float = 0.05, shots: int = 100
         raise ValueError("epsilon must lie in (0, 0.5)")
     rng = np.random.default_rng(rng)
     T = max(1, int(np.ceil(np.log2(np.pi / (8 * epsilon)))))
-    th_lo, th_hi = 0.0, np.pi / 2
-    k, up = 0, True
-    pooled: dict[int, list[int]] = {}
-    queries = n_shots = 0
-    powers: list[int] = []
+    r = Iqae(sampler, alpha / T, shots, min_ratio)
     for _ in range(max_rounds):
-        if (np.sin(th_hi) ** 2 - np.sin(th_lo) ** 2) / 2 <= epsilon:
+        if r.half <= epsilon:
             break
-        k, up = _next_power(k, th_lo, th_hi, up, min_ratio)
-        K = 4 * k + 2
-        h = sampler(k, shots, rng)
-        powers.append(k)
-        queries += shots * (2 * k + 1)
-        n_shots += shots
-        H, N = pooled.setdefault(k, [0, 0])
-        pooled[k] = [H + h, N + shots]
-        a_lo, a_hi = clopper_pearson(H + h, N + shots, alpha / T)
-        if up:
-            phi_lo, phi_hi = np.arccos(1 - 2 * a_lo), np.arccos(1 - 2 * a_hi)
-        else:
-            phi_lo, phi_hi = 2 * np.pi - np.arccos(1 - 2 * a_hi), 2 * np.pi - np.arccos(1 - 2 * a_lo)
-        base = 2 * np.pi * np.floor(K * th_lo / (2 * np.pi))
-        th_lo, th_hi = max(th_lo, (base + phi_lo) / K), min(th_hi, (base + phi_hi) / K)
-        if th_lo > th_hi:  # interval miss (probability <= alpha): collapse and stop
-            th_lo = th_hi = 0.5 * (th_lo + th_hi)
+        r.step(rng)
+        if r.missed is not None:  # interval miss (probability <= alpha): collapse and stop
+            r.lo = r.hi = r.missed
             break
-    lo, hi = float(np.sin(th_lo) ** 2), float(np.sin(th_hi) ** 2)
-    return IQAEResult(float(np.sin(0.5 * (th_lo + th_hi)) ** 2), (lo, hi), queries, n_shots,
-                      max(powers, default=0), tuple(powers))
+    return IQAEResult(float(np.sin(0.5 * (r.lo + r.hi)) ** 2), (float(np.sin(r.lo) ** 2), float(np.sin(r.hi) ** 2)),
+                      r.calls, r.n_shots, max(r.powers, default=0), tuple(r.powers))
