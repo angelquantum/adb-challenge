@@ -20,6 +20,7 @@ probabilities come from a large RB-MC reference, without noise.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import time
 from pathlib import Path
@@ -41,6 +42,7 @@ PILOT = 4000  # reference samples per number of shocks, for the predictions
 REPS = 60  # simulated quantum runs per prediction
 EXACT_STATES = 2 * 5**4  # most shock states (2 x 5^sources) for the direct exact solver
 Z95 = 1.96
+HAS_QJLB = importlib.util.find_spec("qjlb") is not None
 
 
 # ---------------------------------------------------------------- input
@@ -49,6 +51,8 @@ def load(path: Path, data_dir: Path) -> tuple[str, Portfolio, dict]:
     cfg = json.loads(path.read_text())
     track = cfg.get("track")
     if track == "adb_drb":
+        if not HAS_QJLB:
+            raise SystemExit(f"{path}: ADB files need qjlb; run inside the project's .venv (source .venv/bin/activate)")
         from qjlb.bond import BondModel  # only this input needs qjlb
 
         model = BondModel.load(path)
@@ -226,10 +230,15 @@ def run(
     seed: int = 0,
 ) -> dict[str, dict]:
     """Solve each portfolio file; write engine.json. Default portfolios: adb-base.json (next to
-    data_dir), portfolios/central_asia.json and portfolios/portfolio40.json."""
+    data_dir; only with qjlb), portfolios/central_asia.json and portfolios/portfolio40.json."""
     out.mkdir(parents=True, exist_ok=True)
     here = Path(__file__).parent / "portfolios"
-    portfolios = portfolios or [data_dir.parent / "scenarios" / "adb-base.json", here / "central_asia.json", here / "portfolio40.json"]
+    if not portfolios:
+        portfolios = [here / "central_asia.json", here / "portfolio40.json"]
+        if HAS_QJLB:
+            portfolios.insert(0, data_dir.parent / "scenarios" / "adb-base.json")
+        else:
+            print("adb-base.json skipped: it needs qjlb (source .venv/bin/activate)")
     report = {}
     saved = limits.DELTA  # solve_groups changes it; later steps get the default back
     try:
