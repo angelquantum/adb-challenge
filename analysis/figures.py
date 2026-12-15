@@ -20,6 +20,8 @@ from matplotlib.lines import Line2D  # noqa: E402
 from matplotlib.patches import Circle, FancyBboxPatch, Rectangle  # noqa: E402
 from matplotlib.ticker import FixedLocator, FuncFormatter, LogLocator, NullFormatter, NullLocator  # noqa: E402
 
+from analysis.figure_data import TIE  # noqa: E402
+
 WIDTH = 6.5
 
 # one colour per method, the same in every figure
@@ -70,6 +72,37 @@ def percent(axis, ticks) -> None:
     axis.set_major_locator(FixedLocator(ticks))
     axis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}%"))
     axis.set_minor_locator(NullLocator())
+
+
+def fmt(x: float) -> str:
+    """1 in ... labels: 590, 17k, 910k, 1.5M, 2B."""
+    for d, u in ((1e9, "B"), (1e6, "M"), (1e3, "k")):
+        if x >= d:
+            return f"{float(f'{x / d:.2g}'):g}{u}"
+    return f"{float(f'{x:.2g}'):g}"
+
+
+def outside(fig: plt.Figure) -> list[str]:
+    """Panels with no data in view, and marker points outside their axes (data from the
+    figure's own lines, so a hard-coded limit that hides data is caught)."""
+    bad = []
+    for ax in fig.axes:
+        lines = [ln for ln in ax.get_lines() if len(ln.get_xdata()) and ln.get_transform() == ax.transData]  # not axhline/axvline
+        if not lines:
+            continue
+        (x0, x1), (y0, y1) = sorted(ax.get_xlim()), sorted(ax.get_ylim())
+        seen = False
+        for ln in lines:
+            x, y = (np.asarray(v, float) for v in (ln.get_xdata(), ln.get_ydata()))
+            ok = np.isfinite(x) & np.isfinite(y)
+            x, y = x[ok], y[ok]
+            inside = (x >= x0 * 0.999) & (x <= x1 * 1.001) & (y >= y0 * 0.999) & (y <= y1 * 1.001)
+            seen |= bool(inside.any())
+            if ln.get_marker() not in ("None", None, "", " ") and len(x) and not inside.all():
+                bad.append(f"{ax.get_title(loc="left") or ax.get_title() or "panel"}: {int((~inside).sum())} marker(s) outside")
+        if not seen:
+            bad.append(f"{ax.get_title(loc="left") or ax.get_title() or "panel"}: no data in view")
+    return bad
 
 
 # ------------------------------------------------------------ Figure 1: method
@@ -302,11 +335,13 @@ def fig_split(D: dict) -> plt.Figure:
     ax.plot(S[ok], a[ok], "-o", color=SPLIT, ms=4, lw=2)
     ax.axhline(h["p"], color=DARK, lw=0.8, ls=":")
     ax.set_yscale("log")
-    ax.set(xlim=(-0.4, 11.4), ylim=(1e-14, 20), xlabel="Shared shocks $S$", ylabel="Probability", xticks=[0, 3, 6, 9])
+    low = min(W[ok & (W > 0)].min(), a[ok & (a > 0)].min())
+    ax.set(xlim=(-0.4, 11.4), ylim=(10 ** np.floor(np.log10(low) - 0.3), 20), xlabel="Shared shocks $S$", ylabel="Probability",
+           xticks=[0, 3, 6, 9])
     pow10(ax.yaxis, 4)
-    ax.text(6.9, 2.5e-5, "$P(S)$:\nformula", color="#555555", fontsize=8, ha="left", va="center")
+    ax.text(7.6, 2e-3, "$P(S)$:\nformula", color="#555555", fontsize=8, ha="left", va="center")
     ax.text(3.9, 2e-11, "$P(L>T\\,|\\,S)$:\nquantum", color=SPLIT, fontsize=8, ha="left", va="center")
-    ax.text(0.0, h["p"] * 2.2, "$P(L>T)$", fontsize=8, ha="left", va="bottom")
+    ax.text(4.0, h["p"] / 2, "$P(L>T)$", fontsize=8, ha="left", va="top")  # under the line, between the curves
     ax.set_title("(a) Probability of each case")
 
     ax = fig.add_subplot(gs[1])
@@ -325,11 +360,11 @@ def fig_split(D: dict) -> plt.Figure:
     ax.plot(sp, y, "o", color=SPLIT, ms=5.5)
     ax.set_xscale("log")
     ax.set(xlim=(60, 1.5e6), ylim=(-0.6, 2.4), xlabel="Grover steps")
-    ax.set_yticks(y, ["1 in 1,700", "1 in 100k", "1 in 15M"])
+    ax.set_yticks(y, [f"1 in {fmt(1 / r['p'])}" for r in rows])
     pow10(ax.xaxis, 1)
     ax.xaxis.set_major_locator(FixedLocator([1e2, 1e3, 1e4, 1e5, 1e6]))
-    ax.text(sp[-1], -0.22, "split", color=SPLIT, fontsize=8, ha="center", va="top")
-    ax.text(m[-1] * 3, -0.22, "one circuit", color="#3F86C6", fontsize=8, ha="right", va="top")
+    ax.text(sp[-1] / 1.6, y[-1], "split", color=SPLIT, fontsize=8, ha="right", va="center")
+    ax.text(m[-1] * 1.6, y[-1], "one circuit", color="#3F86C6", fontsize=8, ha="left", va="center")
     ax.set_title("(c) Longest circuit")
     return fig
 
@@ -379,10 +414,15 @@ def by_kind(rows: list[dict], level: int = 1) -> list[dict]:
     return [pick[k][min(level, len(pick[k]) - 1)] for k in order]
 
 
-def error_panel(ax, r: dict) -> None:
-    """Relative error against queries for one question of one portfolio."""
+FLOOR_Y = 1e-4  # lowest relative error shown in figures 8 and 9 (0.01%)
+
+
+def error_panel(ax, r: dict, xlim: tuple[float, float]) -> None:
+    """Relative error against queries for one question of one portfolio. A Rao-Blackwell
+    curve wholly below FLOOR_Y inside xlim is named in a note instead."""
     N = np.logspace(1, 14, 60)
     ax.axhline(1, color=DARK, lw=0.7, ls=(0, (1, 1.5)))
+    hidden = []
     for nm in ("Monte Carlo", "stratified", "importance"):
         method_line(ax, nm, N, np.sqrt(r["base"][nm] / N))
     x, y = map(np.array, r["sobol"])
@@ -390,17 +430,26 @@ def error_panel(ax, r: dict) -> None:
         method_line(ax, "Sobol", x, y)
     if r["sd"] is not None:
         x = np.logspace(np.log10(r["pilot"] * 1.05), 7, 120)
-        method_line(ax, "Rao–Blackwell MC", x, np.maximum(r["sd"], 1e-9) / np.sqrt(x - r["pilot"]))
+        y = np.maximum(r["sd"], 1e-9) / np.sqrt(x - r["pilot"])
+        method_line(ax, "Rao–Blackwell MC", x, y)
+        if y[(x >= xlim[0]) & (x <= xlim[1])].max(initial=0) < FLOOR_Y:
+            hidden.append("RB-MC")
     for k, nm in (("one", "IQAE, one circuit"), ("split", "IQAE, split by shocks"), ("rb_iqae", "Rao–Blackwell + IQAE")):
         if k not in r:  # RB+IQAE: 40 countries only (2 and 5 are exact)
             continue
         x, y = map(np.array, r[k])
         first = np.argmax(np.diff(np.r_[x, np.inf]) > 0)
-        method_line(ax, nm, x[first:], np.maximum.accumulate(y[::-1])[::-1][first:])
+        y = np.maximum.accumulate(y[::-1])[::-1]
+        method_line(ax, nm, x[first:], y[first:])
+        if k == "rb_iqae" and y[first:][(x[first:] >= xlim[0]) & (x[first:] <= xlim[1])].max(initial=0) < FLOOR_Y:
+            hidden.append("RB+IQAE")
     ax.set_xscale("log")
     ax.set_yscale("log")
-    ax.set(ylim=(0.2, 100))
-    percent(ax.yaxis, [1, 10, 100])
+    ax.set(xlim=xlim, ylim=(100 * FLOOR_Y, 100))
+    percent(ax.yaxis, [0.01, 0.1, 1, 10, 100])
+    if hidden:
+        ax.text(0.97, 0.95, ", ".join(hidden) + ":\nbelow 0.01% at\nevery budget", transform=ax.transAxes, fontsize=6.5,
+                ha="right", va="top", color=DARK, linespacing=1.0)
 
 
 def fig_queries_all(D: dict) -> plt.Figure:
@@ -411,8 +460,7 @@ def fig_queries_all(D: dict) -> plt.Figure:
     for i, key in enumerate(("adb", "five", "forty")):
         for j, r in enumerate(by_kind(C[key])):
             ax = axes[i, j]
-            error_panel(ax, r)
-            ax.set_xlim(3e2, 1e11)
+            error_panel(ax, r, (3e2, 1e11))
             ax.xaxis.set_major_locator(FixedLocator([1e3, 1e6, 1e9]))
             ax.xaxis.set_minor_locator(NullLocator())
             if i == 0:
@@ -432,8 +480,7 @@ def fig_queries_hard(D: dict) -> plt.Figure:
     for i, (kind, name) in enumerate((("pay", "pay"), ("tail", "Loss > {:.0%}"), ("stop", "Stop-loss {:.0%}"), ("full", "exhausted"))):
         for j, r in enumerate([r for r in rows if r["kind"] == kind]):
             ax = axes[i, j]
-            error_panel(ax, r)
-            ax.set_xlim(3e2, 1e12)
+            error_panel(ax, r, (3e2, 1e12))
             ax.xaxis.set_major_locator(FixedLocator([1e3, 1e6, 1e9, 1e12]))
             ax.xaxis.set_minor_locator(NullLocator())
             lab = f"{r['x']} or more {name}" if kind in ("pay", "full") else name.format(r["x"] / 160)
@@ -455,10 +502,10 @@ def rarity_of(r: dict, rows: list[dict]) -> float:
 KINDS = (("pay", "Joint payment"), ("tail", "Loss > T"), ("stop", "Stop-loss"), ("full", "Joint exhaustion"))
 
 
-def four_panels(height: float) -> tuple[plt.Figure, np.ndarray]:
-    """2x2 log-log panels, one per question kind."""
-    fig, axes = plt.subplots(2, 2, figsize=(WIDTH, height), sharex=True, sharey=True,
-                             gridspec_kw=dict(wspace=0.07, hspace=0.2, left=0.12, right=0.98, top=0.95, bottom=0.11))
+def four_panels(height: float, sharex: bool = True) -> tuple[plt.Figure, np.ndarray]:
+    """2x2 log-log panels, one per question kind; sharex=False lets panel (a) have its own x."""
+    fig, axes = plt.subplots(2, 2, figsize=(WIDTH, height), sharex=sharex, sharey=True,
+                             gridspec_kw=dict(wspace=0.07, hspace=0.3 if not sharex else 0.2, left=0.12, right=0.98, top=0.95, bottom=0.11))
     for i, ax in enumerate(axes.flat):
         ax.set_xscale("log")
         ax.set_yscale("log")
@@ -467,12 +514,21 @@ def four_panels(height: float) -> tuple[plt.Figure, np.ndarray]:
     return fig, axes
 
 
-def rare_axis(ax) -> None:
-    """x axis labelled 100, 1k, ... 10M."""
-    t = {1e2: "100", 1e3: "1k", 1e4: "10k", 1e5: "100k", 1e6: "1M", 1e7: "10M"}
-    ax.xaxis.set_major_locator(FixedLocator(list(t)))
-    ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: t.get(v, "")))
+def rare_axis(ax, lo: float, hi: float) -> None:
+    """Rarity axis from lo to hi, labelled 100, 1k, ... (or 20, 50, 100 inside one decade)."""
+    ax.set_xlim(lo, hi)
+    if hi / lo < 30:
+        t = [v * 10.0**d for d in range(0, 9) for v in (1, 2, 5) if lo <= v * 10.0**d <= hi]
+    else:
+        t = [10.0**d for d in range(0, 10) if lo <= 10.0**d <= hi]
+    ax.xaxis.set_major_locator(FixedLocator(t))
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: fmt(v)))
     ax.xaxis.set_minor_locator(NullLocator())
+
+
+def rarity_range(x) -> tuple[float, float]:
+    """x limits around the data: min / 2 to max x 2."""
+    return min(x) / 2, max(x) * 2
 
 
 def fig_runtime(D: dict) -> plt.Figure:
@@ -483,17 +539,18 @@ def fig_runtime(D: dict) -> plt.Figure:
            ("IQAE split, 100 times faster hardware", "split100", SPLIT, "--", 1.6), ("Rao–Blackwell MC", "rb", RB, "-", 1.8),
            ("Rao–Blackwell + IQAE", "rb_iqae", RBQ, "-", 2.2)]
     ser = [s for s in ser if s[1] in rows[0]["seconds"]]  # older runs have no rb_iqae
+    lo, hi = rarity_range([rarity_of(r, rows) for r in rows if r["kind"] in dict(KINDS)])
     for ax, (kind, _) in zip(axes.flat, KINDS):
         rs = [r for r in rows if r["kind"] == kind]
         x = [rarity_of(r, rows) for r in rs]
         for nm, k, col, ls, lw in ser:
             ax.plot(x, [r["seconds"][k] for r in rs], ls=ls, marker="o", ms=3.5, color=col, lw=lw)
-        ax.set(xlim=(5e2, 5e7), ylim=(0.003, 1e7))
+        ax.set(ylim=(0.003, 1e7))
         t = {0.01: "0.01 s", 1: "1 s", 60: "1 min", 3600: "1 hour", 86400: "1 day", 2.63e6: "1 month"}
         ax.yaxis.set_major_locator(FixedLocator(list(t)))
         ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: t.get(v, "")))
         ax.yaxis.set_minor_locator(NullLocator())
-        rare_axis(ax)
+        rare_axis(ax, lo, hi)
     fig.supylabel("Time to 5% error", fontsize=9, x=0.005)
     fig.legend(handles=[Line2D([], [], color=c, ls=ls, lw=lw, marker="o", ms=3.5, label=nm) for nm, _, c, ls, lw in ser],
                loc="upper center", bbox_to_anchor=(0.53, 0.01), ncol=3, columnspacing=1.4)
@@ -504,13 +561,27 @@ def fig_runtime(D: dict) -> plt.Figure:
 EXACT_BG, RB_BG, Q_BG = "#E9ECEF", "#FBE4D3", "#D7E4F4"
 
 
+GROUP = {"RB": "RB", "Q": "quantum", "RQ": "quantum", "tie": "tie", "floor": "tie"}  # panel (b) colours
+GROUP_BG = {"RB": RB_BG, "quantum": Q_BG, "tie": "#FFFFFF"}
+
+
+def runs(codes: list[str]) -> list[tuple[int, int, str]]:
+    """Stretches [start, end) of equal panel-(b) colour along the error grid."""
+    out, start = [], 0
+    for k in range(1, len(codes) + 1):
+        if k == len(codes) or GROUP[codes[k]] != GROUP[codes[start]]:
+            out.append((start, k, GROUP[codes[start]]))
+            start = k
+    return out
+
+
 def fig_regime(D: dict) -> plt.Figure:
     """Fig 11: which method where (exact, RB-MC, IQAE split, RB+IQAE)."""
     R = D["regime"]
-    fig = plt.figure(figsize=(WIDTH, 4.6))
+    fig = plt.figure(figsize=(WIDTH, 5.3))
 
     # (a) can the exact solver do it?
-    ax = fig.add_axes([0.085, 0.605, 0.375, 0.35])
+    ax = fig.add_axes([0.085, 0.655, 0.375, 0.305])
     plain(ax)
     ax.tick_params(length=3)
     ax.set_yscale("log")
@@ -523,8 +594,8 @@ def fig_regime(D: dict) -> plt.Figure:
     ax.fill_between([60, 62], chance(f5)[-1], 40, color="#FFFFFF", zorder=0.5)
     ax.plot(n5, chance(f5), color="black", lw=2)
     ax.plot(n3, chance(f3), color="black", lw=1.2, ls=(0, (4, 2)))
-    ax.text(41, 1.6, "groups of 5", fontsize=8, ha="center", va="center")
-    ax.text(45, 12.6, "groups of 3", fontsize=8, ha="left", va="bottom", rotation=-16)
+    ax.text(n5[-1], chance(f5)[-1] / 1.25, "groups of 5", fontsize=8, ha="right", va="top")
+    ax.text(n3[-1], chance(f3)[-1] * 1.5, "groups of 3", fontsize=8, ha="right", va="bottom")
     for x, y, t, dx, dy, ha in ((2, chance(1), "ADB bonds", 0.2, -0.5, "left"), (5, R["ca"], "Central Asia", 2, 0.2, "left"), (40, chance(1), "40 countries", 1.8, 0.1, "left")):
         ax.plot(x, y, "o", ms=6, color=SPLIT, mec="white", mew=0.8, zorder=5)
         ax.text(x + dx, y + dy, t, fontsize=8, ha=ha, va="top" if dy < 0 else "bottom")
@@ -534,71 +605,86 @@ def fig_regime(D: dict) -> plt.Figure:
     ax.set(xlabel="Countries in the portfolio", ylabel="Yearly chance that a contract pays")
     ax.set_title("(a) Is the exact solver possible?")
 
-    # (b) if not: for every question, the error below which quantum needs fewer queries
-    ax = fig.add_axes([0.605, 0.605, 0.385, 0.35])
+    # (b) if not: the winner along the wanted error, 40 countries, three rarities per question
+    ax = fig.add_axes([0.605, 0.655, 0.385, 0.305])
     plain(ax)
     ax.tick_params(axis="x", length=3)
     ax.set_xscale("log")
     ax.set(xlim=(5, 0.02), ylim=(4, 0))
-    level = {"pay": (2, 4, 6), "tail": (2, 4, 6), "stop": (2, 4, 6), "full": (3, 5, 7)}  # grid points at the three rarities
+    e = 100 * np.array(R["errors"])
+    edge = np.sqrt(e[1:] * e[:-1])  # stretch boundaries halfway (in log) between grid points
+    lo_e, hi_e = np.r_[e[0], edge], np.r_[edge, e[-1]]
     for i, (k, nm) in enumerate(KINDS):
-        for j, g in enumerate(level[k]):
+        for j, codes in enumerate(R["bars"][k]):
             y, h = i + 0.12 + 0.26 * j, 0.24
-            edge = max(100 * R["cross"][k]["med"][g], 0.0201)
-            ax.barh(y + h / 2, edge - 5, left=5, height=h, color=RB_BG, lw=0)
-            if edge > 0.021:
-                ax.barh(y + h / 2, 0.02 - edge, left=edge, height=h, color=Q_BG, lw=0)
-                ax.plot([edge, edge], [y, y + h], color="black", lw=2, solid_capstyle="butt")
+            ax.add_patch(Rectangle((5, y), 0.02 - 5, h, fc="none", ec="#CCCCCC", lw=0.4))
+            for a, b, g in runs(codes):
+                if g != "tie":
+                    ax.barh(y + h / 2, hi_e[b - 1] - lo_e[a], left=lo_e[a], height=h, color=GROUP_BG[g], lw=0)
+            for rel, col in ((1e-2, 0), (1e-3, 1)):  # the bar must agree with panel (c)
+                at = int(np.argmin(np.abs(np.log(e / (100 * rel)))))
+                assert GROUP[codes[at]] == GROUP[R["best"][j][i + 1][col]], (k, j, rel)
+        mid = R["bars"][k][1]  # labels from the middle rarity's stretches
+        for g, txt, col in (("RB", "RB-MC", "#A34A08"), ("quantum", "quantum", SPLIT)):
+            st = [(np.log10(lo_e[a] / hi_e[b - 1]), a, b) for a, b, gg in runs(mid) if gg == g]
+            if st and max(st)[0] > 0.45:
+                _, a, b = max(st)
+                ax.text(np.sqrt(lo_e[a] * hi_e[b - 1]), i + 0.5, txt, fontsize=8, ha="center", va="center", color=col, fontweight="bold")
         ax.axhline(i + 1, color="black", lw=0.5)
-    ax.axvline(1, color=DARK, lw=0.7, ls=(0, (1, 1.5)))
-    for i, (k, _) in enumerate(KINDS):  # label each side where it has room (log x, 5% .. 0.02%)
-        edge = max(100 * np.median([R["cross"][k]["med"][g] for g in level[k]]), 0.02)
-        if np.log10(5 / edge) > 0.55:
-            ax.text(np.sqrt(5 * edge), i + 0.5, "RB-MC", fontsize=8, ha="center", va="center", color="#A34A08", fontweight="bold")
-        if np.log10(edge / 0.02) > 0.75:
-            ax.text(np.sqrt(0.02 * edge), i + 0.5, "quantum", fontsize=8, ha="center", va="center", color=SPLIT, fontweight="bold")
+    for v in (1, 0.1):
+        ax.axvline(v, color=DARK, lw=0.7, ls=(0, (1, 1.5)))
     ax.set_yticks(np.arange(4) + 0.5, [nm.replace(" ", "\n", 1) if nm.startswith("Joint") else nm for _, nm in KINDS])
     ax.xaxis.set_major_locator(FixedLocator([5, 1, 0.1, 0.02]))
     ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}%"))
     ax.xaxis.set_minor_locator(NullLocator())
     ax.set(xlabel="Wanted relative error")
-    ax.set_title("(b) If exact breaks: fewest queries", fontsize=9)
-    ax.text(0.5, -0.3, "quantum: the better of IQAE split and RB+IQAE", transform=ax.transAxes, fontsize=7, ha="center", va="top", color=DARK)
+    ax.set_title("(b) If exact breaks: fewest queries")
+    ax.legend(handles=[Rectangle((0, 0), 1, 1, fc=RB_BG, label="RB-MC"), Rectangle((0, 0), 1, 1, fc=Q_BG, label="quantum*"),
+                       Rectangle((0, 0), 1, 1, fc="white", ec="#CCCCCC", lw=0.4, label="tie")],
+              loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=3, fontsize=7, handlelength=1.2, columnspacing=1.0)
 
-    # (c) table of use cases
-    ax = fig.add_axes([0.235, 0.005, 0.76, 0.345])
-    ax.set(xlim=(0, 10.3), ylim=(5, 0))
+    # (c) table of use cases: best method, gain over the brief, gain over RB-MC
+    ax = fig.add_axes([0.175, 0.03, 0.82, 0.38])
+    ax.set(xlim=(0, 15.6), ylim=(5, 0))
     ax.axis("off")
-    rows = ["ADB, 2 countries", "Central Asia, 5", "40, about 1 in 2k", "40, about 1 in 100k", "40, about 1 in 15M"]
+    rows = ["ADB, 2 countries", "Central Asia, 5"] + [f"40, about 1 in {fmt(x)}" for x in R["rarity"]]
+    heads = ("Expected\nloss", "Joint\npayment", "Loss\n> T", "Stop-\nloss", "Joint\nexhaust.")
+
+    def cell(x, i, w, t, code):
+        fc, tc = {"RB": (RB_BG, "#8A3D05"), "Q": (SPLIT, "white"), "RQ": (RBQ, "white"), "exact": (EXACT_BG, "#222222"),
+                  "eq": ("#FFFFFF", "#222222")}[code]
+        ax.add_patch(Rectangle((x, i), w, 1, fc=fc, ec="white", lw=1.0))
+        ax.text(x + w / 2, i + 0.5, t, fontsize=7 if w < 1 else 8, ha="center", va="center", color=tc)
+
+    def ratio(v):
+        return f"{v:.2f}" if v < 0.995 else f"{v:.2g}"
+
     for i, nm in enumerate(rows):
         ax.text(-0.12, i + 0.5, nm, fontsize=8, ha="right", va="center")
         for j in range(5):
             if i < 2 or j == 0:  # the expected loss is a sum of averages, exact for any size
-                ax.add_patch(Rectangle((j, i), 1, 1, fc=EXACT_BG, ec="white", lw=1.5))
-                ax.text(j + 0.5, i + 0.5, "exact", fontsize=8, ha="center", va="center", color="#222222")
+                cell(j, i, 1, "exact", "exact")
+                cell(10.6 + j, i, 1, "–", "exact")
             else:
                 for h, c in enumerate(R["best"][i - 2][j]):
-                    fc, tc = {"RB": (RB_BG, "#8A3D05"), "Q": (SPLIT, "white"), "RQ": (RBQ, "white"), "tie": ("#FFFFFF", "#222222")}[c]
-                    ax.add_patch(Rectangle((j + h / 2, i), 0.5, 1, fc=fc, ec="white", lw=1.0))
-                    ax.text(j + 0.25 + h / 2, i + 0.5, {"tie": "="}.get(c, c), fontsize=8, ha="center", va="center", color=tc)
+                    cell(j + h / 2, i, 0.5, {"tie": "=", "floor": "="}.get(c, c), "eq" if c in ("tie", "floor") else c)
+                for h, v in enumerate(R["rb_gain"][i - 2][j]):
+                    code = "eq" if v is None or 1 / TIE < v < TIE else "Q" if v >= TIE else "RB"
+                    cell(10.6 + j + h / 2, i, 0.5, "=" if v is None else ratio(v), code)
             v = R["gain"][i][j]
-            if v >= 1.3:
-                fc, tc, t = SPLIT, "white", (f"{v:.1f}×" if v < 9.95 else f"{float(f'{v:.2g}'):.0f}×")
-            elif v > 0.77:
-                fc, tc, t = "#FFFFFF", "#222222", "tie"
-            else:
-                fc, tc, t = "#FFFFFF", "#222222", f"{v:.2g}×"
-            ax.add_patch(Rectangle((5.3 + j, i), 1, 1, fc=fc, ec="white" if v >= 1.3 else "#CCCCCC", lw=1.5 if v >= 1.3 else 0.6))
-            ax.text(5.8 + j, i + 0.5, t, fontsize=8, ha="center", va="center", color=tc)
-    for x0 in (0, 5.3):
+            code = "Q" if v >= TIE else "eq"
+            cell(5.3 + j, i, 1, f"{fmt(v)}×" if v >= TIE else "tie" if v > 1 / TIE else f"{v:.2g}×", code)
+    for x0, title in ((0, "Best method\n(left 1%, right 0.1%)"), (5.3, "Quantum gain over\nthe brief's samplers, 1%"),
+                      (10.6, "Quantum gain over RB-MC, ×\n(left 1%, right 0.1%)")):
         ax.add_patch(Rectangle((x0, 0), 5, 5, fc="none", ec="black", lw=1, clip_on=False))
         ax.plot([x0, x0 + 5], [2, 2], color="black", lw=2)
-        for j, t in enumerate(("Expected\nloss", "Joint\npayment", "Loss\n> T", "Stop-\nloss", "Joint exh.")):
-            ax.text(x0 + j + 0.5, -0.12, t.replace("Joint exh.", "Joint\nexhaust."), fontsize=8, ha="center", va="bottom", linespacing=1.0)
-    ax.text(2.5, -1.35, "Best of all methods (left 1%, right 0.1%)", fontsize=9, ha="center", va="bottom")
-    ax.text(2.5, 5.15, "RB: Rao–Blackwell MC   Q: IQAE split   RQ: Rao–Blackwell + IQAE", fontsize=7, ha="center", va="top", color=DARK)
-    ax.text(7.8, -1.35, "Quantum gain over the brief, 1%", fontsize=9, ha="center", va="bottom")
-    fig.text(0.008, 0.442, "(c) Use cases", fontsize=9, va="bottom")
+        for j, t in enumerate(heads):
+            ax.text(x0 + j + 0.5, -0.12, t, fontsize=7.5, ha="center", va="bottom", linespacing=1.0)
+        ax.text(x0 + 2.5, -1.2, title, fontsize=8, ha="center", va="bottom", linespacing=1.1)
+    ax.text(0, 5.2, "RB: Rao–Blackwell MC   Q: IQAE split   RQ: Rao–Blackwell + IQAE   =: within 1.3×, or both methods at their "
+            "fixed minimum cost   *quantum: the better of IQAE split and RB+IQAE   40-country rows: one group layout",
+            fontsize=6.5, ha="left", va="top", color=DARK)
+    fig.text(0.008, 0.49, "(c) Use cases", fontsize=9, va="bottom")
     return fig
 
 
@@ -612,7 +698,10 @@ def queries_at(r: dict, rel: float, key: str = "split") -> float:
 def fig_scaling(D: dict) -> plt.Figure:
     """Fig 12: queries for 1% error against rarity, over layouts."""
     rob, rows = D["robust7"], D["cases"]["forty"]
-    fig, axes = four_panels(4.3)
+    xs = {k: [rarity_of(r, rob) for r in rob if r["kind"] == k] + [rarity_of(r, rows) for r in rows if r["kind"] == k] for k, _ in KINDS}
+    own = max(xs["pay"]) / min(xs["pay"]) < 10  # joint payment inside one decade: its own x axis
+    fig, axes = four_panels(4.3, sharex=not own)
+    lo, hi = rarity_range([v for k, v in xs.items() for v in v if not own or k != "pay"])
     mk = {"Monte Carlo": "s", "importance": "v", "stratified": "^", "IQAE, split by shocks": "o", "Rao–Blackwell MC": "D", "IQAE, one circuit": "P",
           "Rao–Blackwell + IQAE": "*"}
     curves = {"Monte Carlo": lambda r: r["base"]["Monte Carlo"] / 1e-4, "importance": lambda r: r["base"]["importance"] / 1e-4,
@@ -633,10 +722,10 @@ def fig_scaling(D: dict) -> plt.Figure:
         rs = [r for r in rows if r["kind"] == kind]
         c, ls, lw = METHOD["IQAE, one circuit"]
         ax.plot([rarity_of(r, rows) for r in rs], [r["queries"]["0.01"]["IQAE one"] for r in rs], color=c, ls=ls, lw=lw, marker="P", ms=4.5)
-        ax.set(xlim=(40, 5e7), ylim=(3e2, 1e13))
-        ax.yaxis.set_major_locator(FixedLocator([1e4, 1e6, 1e8, 1e10, 1e12]))
+        ax.set(ylim=(1e2, 1e14))
+        ax.yaxis.set_major_locator(FixedLocator([1e2, 1e4, 1e6, 1e8, 1e10, 1e12, 1e14]))
         ax.yaxis.set_minor_locator(NullLocator())
-        rare_axis(ax)
+        rare_axis(ax, *(rarity_range(xs["pay"]) if own and kind == "pay" else (lo, hi)))
     fig.supylabel("Queries for 1% error", fontsize=9, x=0.015)
     hs = []
     for nm in ("Monte Carlo", "importance", "stratified", "IQAE, one circuit", "IQAE, split by shocks", "Rao–Blackwell MC", "Rao–Blackwell + IQAE"):
@@ -731,17 +820,19 @@ def fig_complexity(D: dict) -> plt.Figure:
     split = np.array(split)
     fig = plt.figure(figsize=(WIDTH, 2.75))
     ax = fig.add_axes([0.085, 0.17, 0.335, 0.74])
-    ax.plot(np.logspace(2, 9, 10), np.logspace(2, 9, 10), color=DARK, lw=0.8)
+    ax.plot(np.logspace(0, 10, 10), np.logspace(0, 10, 10), color=DARK, lw=0.8)
     for v, c, nm in ((one, MONO, "one circuit"), (split, SPLIT, "split by shocks")):
         if len(v):
             ax.plot(16 * v[:, 0], v[:, 1], "o", ms=3.6, color=c, mec="white", mew=0.3, label=nm)
     ax.set_xscale("log")
     ax.set_yscale("log")
-    ax.set(xlim=(2e2, 3e7), ylim=(2e2, 3e7), xlabel="Queries, formula", ylabel="Queries, simulated")
+    pts = np.concatenate([v * [16, 1] for v in (one, split) if len(v)])
+    lim = (10 ** np.floor(np.log10(pts.min() / 1.5)), 10 ** np.ceil(np.log10(pts.max() * 1.5)))
+    ax.set(xlim=lim, ylim=lim, xlabel="Queries, formula", ylabel="Queries, simulated")
     pow10(ax.xaxis, 2)
     pow10(ax.yaxis, 2)
-    ax.xaxis.set_major_locator(FixedLocator([1e3, 1e5, 1e7]))
-    ax.yaxis.set_major_locator(FixedLocator([1e3, 1e5, 1e7]))
+    ax.xaxis.set_major_locator(FixedLocator(10.0 ** np.arange(1, 10, 2)))
+    ax.yaxis.set_major_locator(FixedLocator(10.0 ** np.arange(1, 10, 2)))
     ax.legend(loc="lower right", handletextpad=0.1, borderpad=0.2)
     ax.set_title("(a) Formula against simulation")
 
@@ -759,7 +850,8 @@ def fig_complexity(D: dict) -> plt.Figure:
             ax.plot(m, y, "*", color=RBQ, ms=9, zorder=5)
         ax.set_yticks(range(4), list(names.values()) if j == 0 else [])
         ax.set_ylim(3.6, -0.6)
-        ax.set_xlim((5e2, 4e5) if j == 0 else (5e3, 1e7))
+        v = [q for kind in names for q in ([x for x in forty if x["kind"] == kind][1]["queries"][rel][m] for m in ("RB-MC", "IQAE split", "RB+IQAE"))]
+        ax.set_xlim(min(v) / 2.5, max(v) * 2.5)
         ax.grid(axis="y", visible=False)
         pow10(ax.xaxis, 1)
         ax.set_title(f"({'bc'[j]}) {'1%' if j == 0 else '0.1%'} error")
@@ -827,11 +919,14 @@ def run(data_dir: Path, out: Path) -> None:
     data = json.loads(path.read_text())
     skip = missing(data)
     (out / "figures").mkdir(exist_ok=True)
+    problems = []
     for name, draw in FIGURES.items():
         if name in skip:
             print(f"  skipped {name}: needs {', '.join(skip[name])}")
             continue
         fig = draw(data)
         fig.savefig(out / "figures" / f"{name}.pdf")
+        problems += [f"{name} {p}" for p in outside(fig)]
         plt.close(fig)
         print("  wrote", name)
+    assert not problems, "data outside the axes:\n  " + "\n  ".join(problems)

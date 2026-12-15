@@ -2,6 +2,9 @@
 
 import json
 
+import numpy as np
+import pytest
+
 from analysis import figure_data, figures
 
 
@@ -85,8 +88,11 @@ def test_shock_split_and_regime_draw(tmp_path):
         (tmp_path / f"{name}.json").write_text(json.dumps(v))
     data = figure_data.collect(tmp_path)
     assert set(data["hard"]) == {"0.3|loss > T", "0.4|loss > T", "0.5|loss > T"}
-    assert len(data["regime"]["cross"]["full"]["med"]) == 8 and len(data["regime"]["gain"]) == 5
-    assert data["regime"]["best"][0][1] == ["RQ", "RQ"]  # RB-MC 2e4 queries vs RB+IQAE 3e3 (split 1e4)
+    R = data["regime"]
+    assert {k: len(v) for k, v in R["bars"].items()} == dict.fromkeys(("pay", "tail", "stop", "full"), 3) and len(R["gain"]) == 5
+    # from the curves: RB-MC (0.5 / e)^2 + 500 against RB+IQAE 1e3 x 0.2 / e (slope -1 past its last point)
+    assert R["best"][0][1] == ["RB", "tie"]  # 1%: 3,000 vs 20,000; 0.1%: 250,500 vs 200,000 (within 1.3x)
+    assert R["rb_gain"][0][1][0] == pytest.approx(3000 / 2e4)
     assert "fig14_complexity" not in figures.missing(data)
     for draw in (figures.fig_split, figures.fig_regime, figures.fig_complexity):
         figures.style()
@@ -124,3 +130,18 @@ def test_benchmark_table(tmp_path):
     lay = [r for r in rows if "layout 3" in r["portfolio"] and r["rel"] == 0.01][0]
     assert lay["RB-MC"] == (0.5 / 0.01) ** 2 + 500 and lay["RB+IQAE"] is not None
     assert (tmp_path / "benchmark.csv").read_text().count("\n") == len(rows) + 1
+
+
+def test_pair_z_where_the_gate_skips():
+    """Figure 3 z is (model - data) / sqrt(model) for every pair, also where the catalogue gate
+    stores 0 (too few rows); names get an en dash. KAZ-TKM in the reference: 2.714 -> 0.0314."""
+    v = dict(K=3, names=["KAZ-TKM"], data=[0.0], before=[2.714], after=[0.0314], z0=[0.0], z1=[0.0])
+    P = figure_data.pair_keys(v)
+    assert P["names"] == ["KAZ–TKM"] and P["z0"][0] == pytest.approx(1.647, abs=1e-3) and P["z1"][0] == pytest.approx(0.177, abs=1e-3)
+
+
+def test_iqae_queries_and_fmt():
+    curve = [[200, 1e3, 1e5], [0.5, 0.2, 0.002]]
+    q = figure_data.iqae_queries(curve, np.array([0.9, 0.02, 0.001]))
+    assert q[0] == 200 and q[1] == pytest.approx(1e4) and q[2] == pytest.approx(2e5)  # floor, interpolated, slope -1
+    assert [figures.fmt(x) for x in (21.3, 589, 17231, 910188, 2e9)] == ["21", "590", "17k", "910k", "2B"]
