@@ -107,7 +107,7 @@ def outside(fig: plt.Figure) -> list[str]:
 
 # ------------------------------------------------------------ Figure 1: method
 def fig_method(D: dict) -> plt.Figure:
-    """Fig 1: flow chart of the method (exact, else split by shocks)."""
+    """Fig 1: flow chart of the method (exact, else split by shocks: RB-MC, IQAE, RB+IQAE)."""
     fig = plt.figure(figsize=(WIDTH, 3.0))
     ax = fig.add_axes([0, 0, 1, 1])
     ax.set(xlim=(0, 100), ylim=(0, 44))
@@ -131,14 +131,17 @@ def fig_method(D: dict) -> plt.Figure:
     arrow(38.5, 30.3, 38.5, 25.2, "breaks", tx=5.2)
     box(0.5, 14, 19, 10.5, "Few shocks:\nlist every case\nexactly", face="#EFEFEF")
     arrow(27.3, 19.2, 20.2, 19.2)
-    box(58, 20.2, 20, 6.2, "Rao–Blackwell MC", face="#FBE3D3", edge=RB)
-    box(58, 11.2, 20, 6.2, "IQAE on $S$ shocks", face="#D6E3F3", edge=SPLIT)
-    arrow(49.7, 20.5, 57.3, 23.3)
-    arrow(49.7, 18.0, 57.3, 14.3)
-    ax.text(68, 27.6, "many shocks", fontsize=8, ha="center", va="bottom")
+    box(56, 22.2, 24, 4.6, "Rao–Blackwell MC", face="#FBE3D3", edge=RB)
+    box(56, 15.6, 24, 4.6, "IQAE on $S$ shocks", face="#D6E3F3", edge=SPLIT)
+    box(56, 9.0, 24, 4.6, "Rao–Blackwell + IQAE", face="#D3EFE6", edge=RBQ)
+    arrow(49.7, 21.0, 55.3, 24.5)
+    arrow(49.7, 19.2, 55.3, 17.9)
+    arrow(49.7, 17.4, 55.3, 11.3)
+    ax.text(68, 27.8, "many shocks", fontsize=8, ha="center", va="bottom")
     box(85, 14, 14, 10.5, "Fewest\nqueries\nwins")
-    arrow(78.7, 23.0, 84.3, 20.8)
-    arrow(78.7, 14.5, 84.3, 17.5)
+    arrow(80.7, 24.5, 84.3, 21.5)
+    arrow(80.7, 17.9, 84.3, 19.2)
+    arrow(80.7, 11.3, 84.3, 16.5)
     box(28, 1, 71, 6.2, "Estimate with error, queries used, method chosen")
     arrow(92, 13.3, 92, 7.9)
     ax.plot([10, 10], [13.3, 4.1], color=DARK, lw=1)
@@ -587,8 +590,14 @@ def fig_regime(D: dict) -> plt.Figure:
     ax.set_yscale("log")
     ax.set(xlim=(0, 62), ylim=(0.9, 40))
     chance = lambda f: 100 * (1 - np.exp(-R["rate"] * np.asarray(f, float)))
-    n5, f5 = np.array(R["border5"]).T
-    n3, f3 = np.array(R["border3"]).T
+
+    def best(w):  # exact is possible if either solver finishes: story merging or listing
+        n, fm = np.array(R[f"border{w}"]).T
+        fl = np.array(R.get(f"list{w}", R[f"border{w}"]))[:, 1]
+        return n, np.maximum(fm, fl)
+
+    n5, f5 = best(5)
+    n3, f3 = best(3)
     ax.set_facecolor(EXACT_BG)
     ax.fill_between(n5, chance(f5), 40, color="#FFFFFF", zorder=0.5)
     ax.fill_between([60, 62], chance(f5)[-1], 40, color="#FFFFFF", zorder=0.5)
@@ -596,14 +605,15 @@ def fig_regime(D: dict) -> plt.Figure:
     ax.plot(n3, chance(f3), color="black", lw=1.2, ls=(0, (4, 2)))
     ax.text(n5[-1], chance(f5)[-1] / 1.25, "groups of 5", fontsize=8, ha="right", va="top")
     ax.text(n3[-1], chance(f3)[-1] * 1.5, "groups of 3", fontsize=8, ha="right", va="bottom")
-    for x, y, t, dx, dy, ha in ((2, chance(1), "ADB bonds", 0.2, -0.5, "left"), (5, R["ca"], "Central Asia", 2, 0.2, "left"), (40, chance(1), "40 countries", 1.8, 0.1, "left")):
+    for x, y, t, dx, dy, ha in ((2, chance(1), "ADB bonds", 0.2, -0.5, "left"), (5, R["ca"], "Central Asia", 2, 0.2, "left"), (40, chance(1), "40 countries", -1.5, -0.3, "right")):
         ax.plot(x, y, "o", ms=6, color=SPLIT, mec="white", mew=0.8, zorder=5)
         ax.text(x + dx, y + dy, t, fontsize=8, ha=ha, va="top" if dy < 0 else "bottom")
     ax.text(1.5, 17, "Exact solver", fontsize=9, ha="left", fontweight="bold", color="#333333")
+    ax.text(1.5, 13.5, "better of merging\nand listing", fontsize=7, ha="left", va="top", color="#333333", linespacing=1.1)
     ax.text(60.5, 31, "Exact breaks: use (b)", fontsize=9, ha="right", va="center", fontweight="bold", color="#333333")
     percent(ax.yaxis, [1, 2, 4, 10, 30])
     ax.set(xlabel="Countries in the portfolio", ylabel="Yearly chance that a contract pays")
-    ax.set_title("(a) Is the exact solver possible?")
+    ax.set_title("(a) Is exact possible? (60 s, rain on)")
 
     # (b) if not: the winner along the wanted error, 40 countries, three rarities per question
     ax = fig.add_axes([0.605, 0.655, 0.385, 0.305])
@@ -647,7 +657,7 @@ def fig_regime(D: dict) -> plt.Figure:
     ax = fig.add_axes([0.175, 0.03, 0.82, 0.38])
     ax.set(xlim=(0, 15.6), ylim=(5, 0))
     ax.axis("off")
-    rows = ["ADB, 2 countries", "Central Asia, 5"] + [f"40, about 1 in {fmt(x)}" for x in R["rarity"]]
+    rows = ["ADB, 2 countries", "Central Asia, 5"] + [f"40†, about 1 in {fmt(x)}" for x in R["rarity"]]
     heads = ("Expected\nloss", "Joint\npayment", "Loss\n> T", "Stop-\nloss", "Joint\nexhaust.")
 
     def cell(x, i, w, t, code):
@@ -682,8 +692,9 @@ def fig_regime(D: dict) -> plt.Figure:
             ax.text(x0 + j + 0.5, -0.12, t, fontsize=7.5, ha="center", va="bottom", linespacing=1.0)
         ax.text(x0 + 2.5, -1.2, title, fontsize=8, ha="center", va="bottom", linespacing=1.1)
     ax.text(0, 5.2, "RB: Rao–Blackwell MC   Q: IQAE split   RQ: Rao–Blackwell + IQAE   =: within 1.3×, or both methods at their "
-            "fixed minimum cost   *quantum: the better of IQAE split and RB+IQAE   40-country rows: one group layout",
-            fontsize=6.5, ha="left", va="top", color=DARK)
+            "fixed minimum cost   *quantum: the better of IQAE split and RB+IQAE\n†40 countries, one group layout: if exact is "
+            "not used. Exact finishes here (see (a)), but to 1e-5 in probability, not to 1% of a rare value.",
+            fontsize=6.5, ha="left", va="top", color=DARK, linespacing=1.3)
     fig.text(0.008, 0.49, "(c) Use cases", fontsize=9, va="bottom")
     return fig
 

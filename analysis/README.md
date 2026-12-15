@@ -25,12 +25,12 @@ Run the pipeline from the project `.venv`. The steps marked *qjlb* import the or
 | `model.model_a` (classes) | `calibrated_seismic.npz` | `model_a_classes.npz/.json` | five countries, sources from the catalogue fit |
 | `model.overlap` | | `overlap.json` | synthetic shared shocks: exact cost and risk |
 | `model.limits` (map) | | `limits.json` | where exact breaks, by group size, frequency and layout |
-| `model.limits` (border) | | `limits_border.json` | **slow, up to ~1 h**: exact border against portfolio size |
+| `model.limits` (border) | | `limits_border.json` | **slow, ~1 h or more**: exact border against portfolio size, for both exact solvers (story merging `border{w}`, listing with rain `list{w}`) |
 | `compare.corner` | | `corner.json` | MC against RB-MC against IQAE on rare losses |
 | `compare.queries_adb` | | `queries_adb.json`, `queries_adb_cases.json` | *qjlb*; ADB's two bonds, the organisers' samplers |
 | `compare.all_cases` | `model_a_pairs.npz` | `all_cases_{five,forty,robust}.json` | every method on 5 and 40 countries, 7 layouts |
 | `compare.benchmark` | `queries_adb_cases.json`, `all_cases_*.json` | `benchmark.csv`, `benchmark.json` | the full benchmark table (below) |
-| `quantum.rb_iqae.rb_iqae` | | (prints only) | exact listing reach; regions part **~10 min** |
+| `quantum.rb_iqae.rb_iqae` | | (prints only) | exact listing at 40 countries with rain (~45 s, ~3 GB); regions part **~10 min** |
 | `quantum.monolithic.circuit_small` | | `circuit_small.json` | PennyLane; 15-wire circuit against brute force |
 | `quantum.stratified.circuit_strata` | | `circuit_strata.json` | PennyLane; stratified IQAE end to end on circuits |
 | `quantum.hardware` | | `hardware.json` | *qjlb*; which circuits fit today's noise |

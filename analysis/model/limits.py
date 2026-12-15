@@ -8,7 +8,8 @@ by fault and floods by river). Each country is in w groups in both layouts.
 Exact = story merging: walk through the groups, keep one entry per hit record of the
 countries that can still be hit, merge equal records, and close countries with no group
 left into the running total. Neglected probability <= DELTA, ten times below the harness
-floor. "Breaks" = more than `budget` seconds (60 = harness limit) or MAX_STATES entries.
+floor. "Breaks" = more than `budget` seconds (60 = harness limit), MAX_STATES entries or out of
+memory. run_border also measures the faster exact solver of quantum/rb_iqae (listing).
 MC time = paths for the harness tolerance on every target, and for a 1-in-a-million loss.
 """
 
@@ -180,26 +181,23 @@ def mc_time(
 
 
 # ---------------------------------------------------------------- run
-def border(
-    A_of, mu_G_of, ns: list[int], budget: float, f_lo: float = 0.05, f_hi: float = 30.0, steps: int = 6,
-) -> list[tuple[int, float]]:
-    """For each n: the largest payment frequency f at which the exact solver finishes, by
-    bisection on log f (steps tries per n). The border falls with n, so each n starts below
-    the last. A_of(n) gives the groups, mu_G_of(n, f) gives (mu, G)."""
+def border(ok, ns: list[int], f_lo: float = 0.05, f_hi: float = 30.0, steps: int = 6) -> list[tuple[int, float]]:
+    """For each n: the largest payment frequency f with ok(n, f) (the exact solver finishes),
+    by bisection on log f (steps tries per n). The border falls with n, so each n starts below
+    the last."""
     out, hi = [], f_hi
     for n in ns:
-        lo, top, A = np.log(f_lo), np.log(hi), A_of(n)
-        ok = lambda f: finishes(A, *mu_G_of(n, f), budget)
-        if ok(hi):
+        lo, top = np.log(f_lo), np.log(hi)
+        if ok(n, hi):
             out.append((n, hi))
             continue
-        if not ok(f_lo):
+        if not ok(n, f_lo):
             out.append((n, 0.0))
             hi = f_lo
             continue
         for _ in range(steps):
             mid = 0.5 * (lo + top)
-            lo, top = (mid, top) if ok(np.exp(mid)) else (lo, mid)
+            lo, top = (mid, top) if ok(n, np.exp(mid)) else (lo, mid)
         out.append((n, float(np.exp(lo))))
         hi = float(np.exp(top))
         print(f"  n = {n}: exact finishes up to f = {np.exp(lo):.3g}", flush=True)
@@ -207,32 +205,56 @@ def border(
 
 
 def finishes(A: np.ndarray, mu: float, G: np.ndarray, budget: float) -> bool:
-    """Does the exact solver finish within the budget?"""
+    """Does the story-merging solver finish within the budget?"""
     try:
         merged_exact(A, mu, G, budget)
         return True
-    except TooHard:
+    except (TooHard, MemoryError):
         return False
 
 
 def run_border(
     data_dir: Path, out: Path, ns: list[int] = (5, 10, 15, 20, 30, 40, 50, 60), ws: list[int] = (5, 3),
-    share: float = 0.5, budget: float = 60.0, seed: int = 0,
+    share: float = 0.5, budget: float = 60.0, seed: int = 0, solvers: tuple[str, ...] = ("merge", "list"),
 ) -> dict:
-    """Where exact breaks, as a function of portfolio size, for irregular groups of w; write
-    limits_border.json (method-map figure). Slow: up to `budget` seconds per try."""
+    """Where exact breaks, as a function of portfolio size, for irregular groups of w; update
+    limits_border.json (method-map figure): border{w} for story merging (merged_exact),
+    list{w} for listing every landing with rain on (quantum/rb_iqae exact_by_listing).
+    Breaks = over `budget` seconds, the solver's state cap, or out of memory. Slow."""
+    from analysis.compare import all_cases as ac  # both import this module
+    from quantum.rb_iqae.rb_iqae import exact_by_listing, portfolio
+
     out.mkdir(parents=True, exist_ok=True)
+    path = out / "limits_border.json"
     terms = json.loads((data_dir / "adb_terms.json").read_text())
     base = contract_rates(terms, ["average"])[0]
     countries = np.load(data_dir / "seismic.npz")["countries"].tolist()
     ca = contract_rates(terms, countries).sum(axis=1)  # the five countries' paying rates per year
-    result = dict(rate=float(base.sum()), ca=float(100 * np.mean(-np.expm1(-ca))))
-    for w in ws:
-        print(f"border, irregular groups of {w}, s = {share}, {budget:g} s per try", flush=True)
-        mu_G = lambda n, f, w=w: (lambda fam: (fam[1], fam[4]))(family(n, w, share, base * f, TERM_YEARS))
-        result[f"border{w}"] = border(lambda n, w=w: groups("mixed", n, w, seed), mu_G, [n for n in ns if n > w], budget)
-    (out / "limits_border.json").write_text(json.dumps(result, indent=2))
-    print(f"wrote {out}/limits_border.json")
+    result = json.loads(path.read_text()) if path.exists() else {}
+    result.update(rate=float(base.sum()), ca=float(100 * np.mean(-np.expm1(-ca))))
+
+    def merge_ok(n: int, f: float, w: int) -> bool:
+        _, mu, _, _, G = family(n, w, share, base * f, TERM_YEARS)
+        return finishes(groups("mixed", n, w, seed), mu, G, budget)
+
+    def list_ok(n: int, f: float, w: int) -> bool:
+        A, mu, _, _, G = portfolio(terms, n, f, w, share, seed)
+        rain = rain_of(average_portfolio(terms, n))
+        try:
+            exact_by_listing(A, mu, G, ac.forty_targets(n, ac.LEVELS, rain[2]), rain, budget)
+            return True
+        except (TooHard, MemoryError):
+            return False
+
+    for name, ok in (("merge", merge_ok), ("list", list_ok)):
+        if name not in solvers:
+            continue
+        for w in ws:
+            print(f"border ({name}), irregular groups of {w}, s = {share}, {budget:g} s per try", flush=True)
+            key = f"border{w}" if name == "merge" else f"list{w}"
+            result[key] = border(lambda n, f, w=w, ok=ok: ok(n, f, w), [n for n in ns if n > w])
+            path.write_text(json.dumps(result, indent=2))
+    print(f"wrote {path}")
     return result
 
 

@@ -102,15 +102,8 @@ def test_shock_split_and_regime_draw(tmp_path):
 def test_border_bisection_on_a_toy_solver():
     from analysis.model import limits
 
-    def mu_G(n, f):  # stands in for family(): the toy "solver" finishes while n * f <= 40
-        return n * f, None
-
-    saved = limits.finishes
-    limits.finishes = lambda A, mu, G, budget: mu <= 40
-    try:
-        b = limits.border(lambda n: None, mu_G, [10, 20], 1.0, f_lo=0.5, f_hi=16.0, steps=12)
-    finally:
-        limits.finishes = saved
+    # the toy "solver" finishes while n * f <= 40
+    b = limits.border(lambda n, f: n * f <= 40, [10, 20], f_lo=0.5, f_hi=16.0, steps=12)
     assert abs(b[0][1] - 4.0) < 0.01 and abs(b[1][1] - 2.0) < 0.01
 
 

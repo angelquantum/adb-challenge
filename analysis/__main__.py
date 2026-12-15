@@ -30,7 +30,7 @@ STEPS: list[tuple[str, Callable[[argparse.Namespace], dict]]] = [
     ("model.model_a", lambda a: dict(seed=a.seed, source="classes")),  # model_a_classes.json; needs catalogue
     ("model.overlap", lambda a: dict(seed=a.seed)),
     ("model.limits", lambda a: dict(seed=a.seed)),
-    ("model.limits", lambda a: dict(seed=a.seed, part="border")),  # limits_border.json; slow (up to ~1 h)
+    ("model.limits", lambda a: dict(seed=a.seed, part="border")),  # limits_border.json, both exact solvers; slow (~1 h)
     ("compare.corner", lambda a: dict(seed=a.seed)),
     ("compare.queries_adb", lambda a: dict(seed=a.seed)),    # needs qjlb
     ("compare.all_cases", lambda a: {}),                     # needs model_a_pairs.npz

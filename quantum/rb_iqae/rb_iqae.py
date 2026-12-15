@@ -1,8 +1,8 @@
 """Rao-Blackwell inside IQAE, and how far exact listing really goes (40-100 countries).
 
 Parts:
-  list     every way the shared shocks can land, listed exactly at 40 countries for as
-           many shocks as memory allows (MAX_STATES); reports the probability left out
+  list     exact targets at 40 countries, earthquake and rain, by listing every way the
+           shared shocks can land (up to P(more shocks) <= limits.DELTA); also the border step's solver
   queries  RB-MC against RB+IQAE and the plain split, 40 countries
   regions  100 regions, twice the shocks, several group layouts (about 10 min)
 
@@ -25,10 +25,11 @@ from scipy.stats import poisson
 
 from analysis.compare import all_cases as ac
 from analysis.model import limits
-from analysis.model.model_a import TERM_YEARS, Q, contract_rates
+from analysis.model.model_a import TERM_YEARS, Q, average_portfolio, contract_rates
 from analysis.model.overlap import family, landings
+from quantum.portfolio import rain_of
 
-MAX_STATES = 1_500_000  # distinct hit vectors kept per number of shocks (~60 MB)
+MAX_STATES = 10_000_000  # distinct hit vectors kept per number of shocks (n bytes each; peak ~3x)
 CHUNK = 20_000  # states expanded at once: CHUNK x K new rows
 
 
@@ -80,14 +81,21 @@ def pattern_table(
 
 
 # ---------------------------------------------------------------- exact listing
-def landing_states(A: np.ndarray, S_top: int) -> Iterator[tuple[int, np.ndarray, np.ndarray]]:
+def landing_states(A: np.ndarray, S_top: int, deadline: float = np.inf) -> Iterator[tuple[int, np.ndarray, np.ndarray]]:
     """For S = 0, 1, ..., S_top: every distinct capped hit vector H after S shocks and its
     probability P. Given S, each shock lands on one of the K groups uniformly, so one more
     shock sends every state to K new ones with probability 1/K each; equal vectors are merged
-    (by a random 64-bit hash of the row). Stops early when the states would exceed MAX_STATES."""
+    (by a random 64-bit hash of the row) as the chunks come in, so memory stays near
+    3 x MAX_STATES rows. Stops early when the states exceed MAX_STATES or past the deadline
+    (time.perf_counter())."""
     K, n = A.shape
     A8 = A.astype(np.int8)
     hash_vec = np.random.default_rng(12345).integers(1, 2**62, n, dtype=np.int64) | 1
+
+    def merge(keys: list, rows: list, probs: list) -> tuple[list, list, list]:
+        u, first, inv = np.unique(np.concatenate(keys), return_index=True, return_inverse=True)
+        return [u], [np.concatenate(rows)[first]], [np.bincount(inv.ravel(), weights=np.concatenate(probs))]
+
     H, P = np.zeros((1, n), np.int8), np.ones(1)
     yield 0, H, P
     for S in range(1, S_top + 1):
@@ -99,35 +107,65 @@ def landing_states(A: np.ndarray, S_top: int) -> Iterator[tuple[int, np.ndarray,
             keys.append(u)
             rows.append(new[first])
             probs.append(np.bincount(inv.ravel(), weights=np.repeat(P[i : i + CHUNK] / K, K)))
-            if sum(len(x) for x in keys) > 4 * MAX_STATES:
-                print(f"  {S} shocks: more than {MAX_STATES:,} states, stopping here", flush=True)
+            if sum(len(x) for x in keys) > 2 * MAX_STATES:
+                keys, rows, probs = merge(keys, rows, probs)
+                if len(keys[0]) > MAX_STATES:
+                    print(f"  {S} shocks: more than {MAX_STATES:,} states, stopping here", flush=True)
+                    return
+            if time.perf_counter() > deadline:
                 return
-        u, first, inv = np.unique(np.concatenate(keys), return_index=True, return_inverse=True)
-        if len(u) > MAX_STATES:
-            print(f"  {S} shocks: {len(u):,} states > {MAX_STATES:,}, stopping here", flush=True)
+        keys, rows, probs = merge(keys, rows, probs)
+        if len(keys[0]) > MAX_STATES:
+            print(f"  {S} shocks: {len(keys[0]):,} states > {MAX_STATES:,}, stopping here", flush=True)
             return
-        H, P = np.concatenate(rows)[first], np.bincount(inv.ravel(), weights=np.concatenate(probs))
+        H, P = rows[0], probs[0]
         yield S, H, P
 
 
-def part_list(terms: dict, S_top: int) -> None:
-    """Exact targets at 40 countries by listing every landing of up to S_top shocks."""
-    A, mu, _, _, G = portfolio(terms, 40)
-    K, targets = len(A), ac.forty_targets(40, ac.LEVELS)
-    table, _, _ = pattern_table(S_top, 40, G, targets)
-    p, done = np.zeros(len(targets)), -1
-    t0 = time.perf_counter()
-    for S, H, P in landing_states(A, S_top):
-        # f depends only on the pattern: how many countries were hit 0, 1, 2, 3, 4+ times
+def exact_by_listing(
+    A: np.ndarray, mu: float, G: np.ndarray, targets: dict, rain=None, budget: float = 60.0,
+    delta: float = limits.DELTA, verbose: bool = False,
+) -> tuple[np.ndarray, int]:
+    """Every target exactly, from every landing of up to S_top shared shocks: S_top is the
+    fewest with P(more shocks) <= delta (the same neglected probability as limits.merged_exact).
+    Returns the values and S_top. Raises limits.TooHard past `budget` seconds or MAX_STATES."""
+    t0, K = time.perf_counter(), len(A)
+    S_top = 0
+    while poisson.sf(S_top, K * mu) > delta:
+        S_top += 1
+    weight: dict[tuple, float] = {}  # pattern (countries hit 0, 1, 2, 3, 4+ times) -> probability
+    for S, H, P in landing_states(A, S_top, t0 + budget):
         pats = np.stack([(H == j).sum(axis=1) for j in range(Q + 1)], axis=1)
         u, inv = np.unique(pats, axis=0, return_inverse=True)
-        f = np.array([table[tuple(int(x) for x in row)] for row in u])
-        p += poisson.pmf(S, K * mu) * (np.bincount(inv.ravel(), weights=P, minlength=len(u)) @ f)
-        done = S
-        print(f"  {S} shocks: {len(H):>10,} distinct hit vectors, {time.perf_counter() - t0:6.2f} s", flush=True)
-    print(f"  left out (more than {done} shocks): at most {poisson.sf(done, K * mu):.1e}")
+        for row, pr in zip(u, poisson.pmf(S, K * mu) * np.bincount(inv.ravel(), weights=P, minlength=len(u))):
+            weight[tuple(row)] = weight.get(tuple(row), 0.0) + pr
+        if verbose:
+            print(f"  {S} shocks: {len(H):>10,} distinct hit vectors, {time.perf_counter() - t0:6.2f} s", flush=True)
+        if time.perf_counter() - t0 > budget:
+            raise limits.TooHard
+        if S == S_top:
+            break
+    else:
+        raise limits.TooHard  # landing_states stopped: MAX_STATES or deadline
+    # f depends only on the pattern: one representative hit vector per pattern
+    pats = list(weight)
+    hits = np.array([np.repeat(np.arange(Q + 1), h) for h in pats])
+    f = np.concatenate([ac.moments(hits[i : i + 4000], G, targets, rain)[0] for i in range(0, len(hits), 4000)])
+    if time.perf_counter() - t0 > budget:
+        raise limits.TooHard
+    return np.array([weight[h] for h in pats]) @ f, S_top
+
+
+def part_list(terms: dict, n: int = 40) -> None:
+    """Exact targets at n countries (earthquake and rain) by listing every landing."""
+    A, mu, _, _, G = portfolio(terms, n)
+    rain = rain_of(average_portfolio(terms, n))
+    targets = ac.forty_targets(n, ac.LEVELS, rain[2])
+    t0 = time.perf_counter()
+    p, S_top = exact_by_listing(A, mu, G, targets, rain, budget=np.inf, verbose=True)
+    print(f"  {time.perf_counter() - t0:.1f} s; left out (more than {S_top} shocks): at most {poisson.sf(S_top, len(A) * mu):.1e}")
     for (name, t), v in zip(targets.items(), p):
-        print(f"  {name:>22}: {v:.4e}" + ("  (share of the largest value)" if t[0] in ("loss", "stop") else ""))
+        print(f"  {name:>22}: {v:.4e}" + ("  USD" if t[0] in ("loss", "stop") else ""))
 
 
 # ---------------------------------------------------------------- query costs
@@ -206,16 +244,15 @@ def part_regions(terms: dict, layouts: int, reps: int, samples: int, n: int = 10
 
 # ---------------------------------------------------------------- run
 def run(
-    data_dir: Path, out: Path, parts: list[str] = ("list", "queries", "regions"), shocks: int = 6,
+    data_dir: Path, out: Path, parts: list[str] = ("list", "queries", "regions"),
     layouts: int = 5, reps: int = 30, samples: int = 6000,
 ) -> None:
-    """Run the chosen parts. shocks = most shared shocks listed by the list part (it stops
-    earlier if the states exceed MAX_STATES)."""
+    """Run the chosen parts."""
     terms = json.loads((data_dir / "adb_terms.json").read_text())
     for part in parts:
         print(f"\n{part}")
         if part == "list":
-            part_list(terms, shocks)
+            part_list(terms)
         elif part == "queries":
             part_queries(terms, reps)
         else:

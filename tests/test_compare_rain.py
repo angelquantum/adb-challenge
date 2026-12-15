@@ -106,3 +106,28 @@ def test_rb_mc_sampled_matches_exact(setup):
     assert (runs[:, 2] > 0).all()
     assert np.sqrt(np.mean((runs[:, 0] / exact - 1) ** 2)) < 0.02
     assert np.sqrt(np.mean(((runs[:, 0] - exact) / runs[:, 1]) ** 2)) < 2
+
+
+def test_exact_by_listing_matches_portfolio(setup):
+    """The border's fast exact solver (listing every landing, rain on) against exact_targets;
+    and it breaks when the states pass MAX_STATES."""
+    from quantum.rb_iqae import rb_iqae
+
+    terms, A, mu, G, rain = setup
+    n = A.shape[1]
+    targets = targets_for(n, rain[2])
+    got, _ = rb_iqae.exact_by_listing(A, mu, G, targets, rain, delta=1e-12)
+    pf = replace(model_a.average_portfolio(terms, n), groups=tuple((tuple(np.flatnonzero(a)), mu / model_a.TERM_YEARS) for a in A))
+    want, top = exact_targets(pf), pf.total_principal
+    assert got[0] == pytest.approx(want["expected_loss"], rel=1e-9, abs=1e-12 * top)
+    assert got[2] == pytest.approx(want["all_pay"], rel=1e-9, abs=1e-12)
+    assert got[3] == pytest.approx(want["exceedance"], rel=1e-9, abs=1e-12)
+    assert got[4] == pytest.approx(want["stop_loss"], rel=1e-9, abs=1e-12 * top)
+    assert got[6] == pytest.approx(want["all_exhausted"], rel=1e-9, abs=1e-12)
+    saved = rb_iqae.MAX_STATES
+    try:
+        rb_iqae.MAX_STATES = 5
+        with pytest.raises(limits.TooHard):
+            rb_iqae.exact_by_listing(A, mu, G, targets, rain, delta=1e-12)
+    finally:
+        rb_iqae.MAX_STATES = saved
