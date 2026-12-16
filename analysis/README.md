@@ -96,6 +96,7 @@ Results use the harness format, with 95% intervals and the method and queries of
 | fig11 method map | `model.limits` (border), `compare.queries_adb`, `compare.all_cases` |
 | fig12 scaling | `compare.all_cases` (robust) |
 | fig14 complexity and RB+IQAE | `compare.queries_adb`, `compare.all_cases` |
+| fig15 input cases (links and answers) | `engine` (its `portfolio` summary) |
 
 To redraw from the outputs that already exist, without recomputing anything:
 

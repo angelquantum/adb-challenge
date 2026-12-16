@@ -163,6 +163,8 @@ def collect(out: Path) -> dict:
         data.update({k: v for k, v in shock_split_keys(cases["forty"]).items() if v})  # older runs have no strata
     if (v := _read(out, "all_cases_robust")) is not None:
         data["robust7"] = v
+    if (v := _read(out, "engine")) is not None and all("portfolio" in r for r in v.values()):
+        data["engine"] = v  # older engine.json has no portfolio summary
     border = _read(out, "limits_border")
     if border is not None and {"adb", "five", "forty"} <= set(cases):
         data.update(regime_keys(border, cases))

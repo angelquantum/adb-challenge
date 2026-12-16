@@ -192,8 +192,21 @@ def solve_groups(title: str, pf: Portfolio, kp: int, kf: int, accuracy: float, b
     return results
 
 
+def summary(title: str, pf: Portfolio) -> dict:
+    """How the countries are linked, for the input-cases figure: shared earthquake groups
+    (members, rate per year), shared rain rate, each country's paying earthquake and rain
+    rates (mean over countries), T, principal."""
+    A, rate, _, _ = pf.quake_sources()
+    _, quake, _, rain, shared_rain = pf.rates()
+    groups = [np.flatnonzero(a).tolist() for a in np.atleast_2d(A)] if len(rate) else []
+    return dict(title=title, countries=[c.name for c in pf.countries], groups=groups, group_rates=np.ravel(rate).tolist(),
+                shared_rain=float(shared_rain), quake=float(np.mean(quake)), rain=float(np.mean(rain)),
+                threshold=float(pf.threshold), principal=float(pf.total_principal), years=pf.years)
+
+
 def solve(path: Path, data_dir: Path, accuracy: float, budget: float, seed: int) -> dict:
-    """One portfolio file -> result in the harness format, plus the method of every target."""
+    """One portfolio file -> result in the harness format, plus the method of every target and
+    a summary of the portfolio (key "portfolio")."""
     t0 = time.perf_counter()
     title, pf, opts = load(path, data_dir)
     if 2 * 5 ** len(pf.quake_sources()[1]) <= EXACT_STATES:
@@ -203,7 +216,8 @@ def solve(path: Path, data_dir: Path, accuracy: float, budget: float, seed: int)
     names = [r["target"] for r in rows]
     resources = dict(method="angelq_engine", execution="classical_cpu, quantum simulated", seconds=time.perf_counter() - t0,
                      methods={r["target"]: r["method"] for r in rows}, queries={r["target"]: r["queries"] for r in rows})
-    return to_result(names, *(np.array([r[k] for r in rows]) for k in ("estimate", "low", "high")), resources)
+    return dict(to_result(names, *(np.array([r[k] for r in rows]) for k in ("estimate", "low", "high")), resources),
+                portfolio=summary(title, pf))
 
 
 # ---------------------------------------------------------------- run

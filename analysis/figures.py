@@ -874,13 +874,106 @@ def fig_complexity(D: dict) -> plt.Figure:
     return fig
 
 
+# ------------------------------------------------------ Figure 15: the engine's inputs
+GEO = {"KAZ": (0.55, 0.80), "UZB": (0.38, 0.47), "TKM": (0.12, 0.25), "KGZ": (0.80, 0.50), "TJK": (0.62, 0.22)}  # rough map
+
+
+def usd(x: float) -> str:
+    """\\$ amount with B/M/k (escaped: matplotlib reads $ as maths)."""
+    return f"\\${x / 1e9:.2f}B" if x >= 1e9 else f"\\${x / 1e6:.0f}M" if x >= 1e6 else f"\\${x / 1e3:.0f}k"
+
+
+def fig_inputs(D: dict) -> plt.Figure:
+    """Fig 15: per engine input, how the countries are linked and what the engine answered."""
+    E = D["engine"]
+    fig = plt.figure(figsize=(WIDTH, 5.2))
+    rows = ["Expected loss", "Joint payment", "Loss > T", "Stop-loss", "Joint exhaustion"]
+    link = DARK
+    for col, r in enumerate(E.values()):
+        P = r["portfolio"]
+        n, names = len(P["countries"]), P["countries"]
+        synthetic = set(names) == {"average"}
+        x0 = 0.03 + col * 0.33
+
+        # top: shared earthquake groups (lines, width by rate) inside the shared rain (dashed)
+        ax = fig.add_axes([x0, 0.53, 0.29, 0.36])
+        ax.set(xlim=(-0.02, 1.02), ylim=(-0.04, 1.0), aspect="equal")
+        ax.axis("off")
+        title = P["title"].split(": ")[-1].split(" (")[0].replace(", irregular groups of 5", "")
+        ax.text(0.5, 1.20, title, ha="center", va="bottom", fontsize=9, fontweight="bold", transform=ax.transAxes)
+        ax.text(0.5, 1.10, "synthetic stress test" if synthetic else "real countries", ha="center", va="bottom",
+                fontsize=7.5, color=DARK, transform=ax.transAxes)
+        G, rate = P["groups"], P["group_rates"]
+        if synthetic:
+            ang = np.linspace(0, 2 * np.pi, n, endpoint=False) + np.pi / 2
+            xy = np.c_[0.5 + 0.40 * np.cos(ang), 0.48 + 0.40 * np.sin(ang)]
+            for k, g in enumerate(G):  # every group: a star from its centre; group 0 drawn bold
+                c = xy[g].mean(axis=0)
+                for i in g:
+                    ax.plot([c[0], xy[i, 0]], [c[1], xy[i, 1]], color=link if k == 0 else MID, lw=1.3 if k == 0 else 0.3,
+                            alpha=1 if k == 0 else 0.4, zorder=2 if k == 0 else 1)
+            ax.text(0.5, 0.48, f"{len(G)} groups of {len(G[0])}\neach country in {len(G) * len(G[0]) // n}\n{100 * rate[0]:.2f}%/yr each",
+                    ha="center", va="center", fontsize=6.5, color=DARK, bbox=dict(fc="white", ec="none", pad=1), zorder=5)
+            radius = 0.022
+        else:
+            xy = np.array([GEO[c] for c in names]) if set(names) <= set(GEO) and n > 2 else np.c_[np.linspace(0.25, 0.75, n), np.full(n, 0.5)]
+            for g, rt in zip(G, rate, strict=True):
+                (xa, ya), (xb, yb) = xy[g[0]], xy[g[1]]
+                ax.plot([xa, xb], [ya, yb], color=link, lw=0.8 + 600 * rt, zorder=1, solid_capstyle="round")
+                above = n == 2 or abs(ya - yb) < 0.1
+                dx, dy, ha = (0, 0.06, "center") if above else (0.05, 0.03, "left") if ya > 0.6 or yb > 0.6 else (-0.04, -0.05, "right")
+                ax.text((xa + xb) / 2 + dx, (ya + yb) / 2 + dy, f"{100 * rt:.2f}%/yr", fontsize=6.5, color=DARK, ha=ha, va="center")
+            radius = 0.1 if n == 2 else 0.08
+        for i in range(n):
+            ax.add_patch(Circle(xy[i], radius, fc="white", ec=DARK, lw=1.0, zorder=3))
+            if not synthetic:
+                ax.text(*xy[i], names[i], ha="center", va="center", fontsize=7, zorder=4)
+        ax.add_patch(FancyBboxPatch((0.02, 0.02), 0.96, 0.92, boxstyle="round,pad=0,rounding_size=0.08", fc="none", ec=MID,
+                                    lw=0.9, ls=(0, (3, 2))))
+        ax.text(0.5, -0.06, f"shared rain, all countries: {100 * P['shared_rain']:.2f}%/yr", ha="center", va="top", fontsize=6.5, color=DARK)
+        ax.text(0.5, -0.22, f"each country: quake {100 * P['quake']:.1f}%/yr, rain {100 * P['rain']:.1f}%/yr\n"
+                f"T = {usd(P['threshold'])} of {usd(P['principal'])}, {P['years']}-year term",
+                ha="center", va="top", fontsize=7, linespacing=1.3)
+
+        # bottom: the answers and the method behind each
+        ax = fig.add_axes([x0, 0.02, 0.29, 0.33])
+        ax.set(xlim=(0, 1), ylim=(len(rows) + 0.9, 0))
+        ax.axis("off")
+        est, res = r["estimates"], r["resources"]
+        for i, (label, k) in enumerate(zip(rows, est, strict=True)):
+            v, method, q = est[k]["estimate"], res["methods"][k], res["queries"][k]
+            y = i + 0.9
+            sub = ""
+            if i in (1, 4):
+                word = "pay" if i == 1 else "exhausted"
+                sub = (f"both {word}" if n == 2 else f"all {n} {word}") if n <= 5 else f"{k.split()[0]} of {n} {word}"
+            if col == 0:
+                ax.text(-0.04, y + 0.5, label, ha="right", va="center", fontsize=8)
+            ax.text(0.03, y + 0.5 - (0.13 if sub else 0), usd(v) if i in (0, 3) else f"1 in {fmt(1 / v)}", ha="left", va="center",
+                    fontsize=8, fontweight="bold")
+            if sub:
+                ax.text(0.03, y + 0.8, sub, ha="left", va="center", fontsize=6, color=DARK)
+            fc, tc = {"exact": (EXACT_BG, "#222222"), "RB-MC": (RB_BG, "#8A3D05"), "RB+IQAE": (RBQ, "white"),
+                      "IQAE split": (SPLIT, "white")}.get(method, (EXACT_BG, "#222222"))
+            ax.add_patch(Rectangle((0.55, y + 0.08), 0.43, 0.84, fc=fc, ec="none"))
+            ax.text(0.765, y + 0.5, method if not q else f"{method}\n{q:,} queries", ha="center", va="center", fontsize=6.5, color=tc,
+                    linespacing=1.1)
+            ax.plot([0, 1], [y, y], color="#DDDDDD", lw=0.6)
+        ax.text(0.03, 0.45, "answer", fontsize=7, color=DARK, va="center")
+        ax.text(0.765, 0.45, "method", fontsize=7, color=DARK, va="center", ha="center")
+        sec = res["seconds"]
+        ax.text(0.5, len(rows) + 0.95, f"engine time {sec:.2g} s" if sec >= 0.1 else f"engine time {1000 * sec:.0f} ms",
+                ha="center", va="top", fontsize=6.5, color=DARK)
+    return fig
+
+
 FIGURES = {
     "fig1_method": fig_method, "fig2_dependence": fig_dependence, "fig3_calibration": fig_calibration,
     "fig4_overlap": fig_overlap, "fig5_exact_limits": fig_limits, "fig6_shock_split": fig_split,
     "fig7_circuit_check": fig_circuit, "fig8_queries_all": fig_queries_all,
     "fig9_queries_40countries": fig_queries_hard, "fig10_runtime": fig_runtime,
     "fig11_method_map": fig_regime, "fig12_scaling": fig_scaling, "fig13_loader_circuit": fig_loader,
-    "fig14_complexity": fig_complexity,
+    "fig14_complexity": fig_complexity, "fig15_input_cases": fig_inputs,
 }
 
 # data each figure reads: "a.b" = key b inside key a; "a.b.0.c" = field c of the first row of a.b
@@ -896,6 +989,7 @@ NEEDS = {
     "fig10_runtime": ["cases.forty.0.seconds"],
     "fig11_method_map": ["regime"],
     "fig12_scaling": ["robust7", "cases.forty"],
+    "fig15_input_cases": ["engine"],
     "fig14_complexity": ["cases.adb.0.scale", "cases.five.0.scale", "cases.forty.1.strata.listed", "cases.forty.1.rb_iqae"],
 }
 
