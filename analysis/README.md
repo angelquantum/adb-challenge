@@ -22,7 +22,7 @@ Run the pipeline from the project `.venv`. The steps marked *qjlb* import the or
 | `catalogue.lca` | | `lca_{peril}_K*.npz`, `lca_{peril}_gate.json` | latent-class fit, K chosen by gates |
 | `catalogue.split_background` | `lca_seismic_K*.npz` | `calibrated_seismic.npz`, `split_background*.json` | background class → one stream per country |
 | `model.model_a` | | `model_a_pairs.npz/.json` | five countries, shared sources from joint pairs |
-| `model.model_a` (classes) | `calibrated_seismic.npz` | `model_a_classes.npz/.json` | five countries, sources from the catalogue fit |
+| `model.model_a` (classes) | `calibrated_seismic.npz` | `model_a_classes.npz/.json` | five countries, sources from the catalogue fit; run `catalogue.lca` and `catalogue.split_background` first, or `--steps model.model_a` alone fails here |
 | `model.overlap` | | `overlap.json` | synthetic shared shocks: exact cost and risk |
 | `model.limits` (map) | | `limits.json`, `limits_check.json` | where exact (compiled listing, 60 s) breaks, by group size, frequency and layout; treewidth and 5^treewidth per cell; brute-force cross-check on small portfolios. Up to ~1 h (48 cells, each up to 60 s), ~1.5 GB |
 | `model.limits` (border) | | `limits_border.json` | **slow, ~1 h or more**: exact border against portfolio size, for both exact solvers (story merging `border{w}`, listing with rain `list{w}`) |
@@ -123,15 +123,55 @@ python -m analysis --data-dir $H/data --steps compare.benchmark figure_data figu
 | Table 9, rarity exponents (five layouts) | `--steps compare.all_cases` | `all_cases_robust.json` |
 | 3-qubit noise test | `--steps quantum.hardware` | `hardware.json` |
 | Figures | `--steps figure_data figures` | `figures/` |
-| Organisers' test, 10 repeats | the organisers' harness on `team_solver.py`, with `ANGELQ_METHOD=exact` (the default is `distributed_iqae`) | the organisers' report, not in `out/` |
+| Organisers' test, 10 repeats | see *Organisers' test* below | the organisers' report, not in `out/` |
 
-All `--steps` lines are `python -m analysis --data-dir $H/data --steps ...`.
+All `--steps` lines are `python -m analysis --data-dir $H/data --steps ...`. The same seed and code give the same numbers on every run: a number that differs from the draft comes from a code change, not from chance.
+
+### Organisers' test
+
+The six cases (three ADB, three World Bank) are made by the organisers' generator, `qjlb holdout --output private-evaluation/suite`, which draws a new random seed each time. To repeat our run exactly, get `private-evaluation/suite` from us; a new suite is a new test.
+
+```bash
+ANGELQ_METHOD=exact qjlb evaluate $H/private-evaluation/suite \
+  --output /tmp/team-report --execution classical_cpu --trusted-code \
+  --pass-env ANGELQ_METHOD -- python "$PWD/team_solver.py"
+```
+
+`--pass-env ANGELQ_METHOD` is required: the evaluator passes only `PATH` and `LANG` to the solver. Without it, the ADB cases run the default `distributed_iqae`, which reports `hybrid` execution, and every ADB run is rejected as invalid ("execution differs from the declared entry"). The command also runs the organisers' four samplers on every case, so it takes about 10 minutes.
+
+### Run times
+
+Measured on 22 Dec 2026, one step at a time, on a laptop: Intel Core i5-1135G7 (4 cores, 8 threads, 2.4 GHz), 34 GiB RAM, Ubuntu 24.04, Python 3.12. No step used more than about 1.5 GB.
+
+| Step | Time |
+|---|---|
+| `catalogue.wb_stats` | 1 s |
+| `catalogue.lca` | 66 s |
+| `catalogue.split_background` | 33 s |
+| `model.model_a` (both) | 12 s |
+| `model.overlap` | 60 s |
+| `model.limits` (map, then border) | 23 min + 52 min |
+| `compare.corner` | 4 s |
+| `compare.queries_adb` | 31 s |
+| `compare.all_cases` | 8.5 min |
+| `compare.benchmark` | about 1 s |
+| `quantum.rb_iqae.rb_iqae` | 7 min |
+| `quantum.monolithic.circuit_small` | 13 s |
+| `quantum.stratified.circuit_strata` | 48 s |
+| `quantum.hardware` | 11 s |
+| `engine` | 53 s |
+| `figure_data`, `figures` | under 1 min |
+| `check_assumptions.py` | under 1 min |
+| tests (`pytest`) | 80 s |
+| Organisers' test | about 10 min |
+
+In total about 2 h 15 min, of which `model.limits` is 75 min.
 
 ## Tests
 
 ```bash
 python -m pytest                    # needs the harness next to this repository, or:
-ADB_HARNESS=/path/to/harness python -m pytest
+ADB_HARNESS=/path/to/harness QJLB_SUITE=/path/to/harness/private-evaluation/suite python -m pytest
 ```
 
-Tests that need the harness data are skipped when it is not found.
+Tests that need the harness data are skipped when it is not found, without an error: check the skip count (`-rs`). `tests/test_adapter.py` looks only next to this repository or at `QJLB_SUITE`, not at `ADB_HARNESS`. With both set, everything passes and only its three World Bank cases are skipped.

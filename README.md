@@ -9,8 +9,11 @@ Run the commands below from the repository root with Python 3.12.
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
+python -m pip install -e ../adb-challenge-quantum-joint-loss-scenario-public-main   # the organisers' qjlb package
 python -m pytest
 ```
+
+The organisers' repository must sit next to this one. Without qjlb, the tests that need it are skipped and the Phase 2 steps marked *qjlb* fail.
 
 On Windows PowerShell, activate with `.venv\Scripts\Activate.ps1`.
 
