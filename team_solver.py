@@ -13,10 +13,19 @@ from quantum.portfolio import TARGETS, exact_targets
 METHOD = os.environ.get("ANGELQ_METHOD", "distributed_iqae")  # or "exact"
 EPSILON, SHOTS = 0.005, 256  # passes all ADB tolerances in local tests (E[L] is the tightest)
 
+def world_bank_exact(model):
+    """One pass over the event list: each row is paid separately, with no term limit."""
+    h = model.peril  # 0 = earthquake row, 1 = flood row
+    pay = model.limit * np.clip((model.loss - model.attachment[h]) / (model.exhaustion[h] - model.attachment[h]), 0, 1)
+    total = pay.sum(axis=1)
+    values = model.rates @ np.column_stack([model.loss.sum(axis=1), total, (pay > 0).all(axis=1),
+                                            total > model.threshold, np.maximum(total - model.threshold, 0)])
+    return to_result(model.metric_names, values, values, values, {
+        "method": "angelq_exact_one_pass", "execution": "classical_cpu", "model_evaluations": len(h)})
 
 def solve(model, samples, seed):
     if model.config["track"] != "adb_drb":
-        raise NotImplementedError("World Bank track not supported yet")
+        return world_bank_exact(model) #raise NotImplementedError("World Bank track not supported yet")
     pf = portfolio_from_qjlb(model)
     if METHOD == "exact":
         values = list(exact_targets(pf).values())  # the engine's exact solver
