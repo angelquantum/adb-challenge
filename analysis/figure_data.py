@@ -12,6 +12,8 @@ import json
 from pathlib import Path
 
 import numpy as np
+from scipy.special import gammaln
+from scipy.stats import poisson
 
 from analysis.compare.common import BRIEF
 
@@ -134,9 +136,93 @@ def regime_keys(border: dict, cases: dict) -> dict:
         return float(np.nanmin([q[m] for m in BRIEF]) / quantum(q))
 
     uses = [by_kind(cases["adb"]), by_kind(cases["five"])] + [by_kind(cases["forty"], lv) for lv in range(3)]
-    rarity = [1 / next(r["value"] for r in rows if r["kind"] == "tail") for rows in uses[2:]]
-    return dict(regime=dict(border, errors=ERRORS.tolist(), bars=bars, best=best, rb_gain=rb_gain, rarity=rarity,
+    prob = [next(r["value"] for r in rows if r["kind"] == "tail") for rows in uses[2:]]  # P(loss > T) per level
+    formula = {f"formula{w}": formula_border(border["rate"], w) for w in (5, 3)}
+    return dict(regime=dict(border, **formula, errors=ERRORS.tolist(), bars=bars, best=best, rb_gain=rb_gain, prob=prob,
                             gain=[[gain(r) for r in rows] for rows in uses]))
+
+
+CASES_MAX = 2e9  # landing cases the compiled listing solver gets through in about 12 s
+TAIL_CUT = 1e-10  # S* = smallest S with P(more than S* shocks) below this
+
+
+def landing_cases(K: int, mean: float) -> float:
+    """sum over S <= S* of C(K + S - 1, S): the ways S shocks can land on K groups, S* the
+    smallest S with P(S > S*) < TAIL_CUT for S ~ Poisson(mean)."""
+    top = int(poisson.isf(TAIL_CUT, mean)) + 1
+    while poisson.sf(top, mean) >= TAIL_CUT:
+        top += 1
+    S = np.arange(top + 1)
+    return float(np.exp(gammaln(K + S) - gammaln(K) - gammaln(S + 1)).sum())
+
+
+def formula_border(rate: float, w: int, share: float = 0.5, ns=range(5, 61)) -> list[list[float]]:
+    """Predicted exact border for irregular groups of w: per portfolio size n (n groups), the
+    largest payment frequency f with landing_cases <= CASES_MAX (bisection on log f in
+    [0.05, 30]); each group's shocks per term = share x rate x f x years / w, as model.overlap.family."""
+    from analysis.model.model_a import TERM_YEARS
+
+    out = []
+    for n in ns:
+        if n <= w:
+            continue
+        ok = lambda f: landing_cases(n, n * share * rate * f * TERM_YEARS / w) <= CASES_MAX
+        lo, hi = np.log(0.05), np.log(30.0)
+        if ok(30.0):
+            out.append([n, 30.0])
+            continue
+        if not ok(0.05):
+            out.append([n, 0.0])
+            continue
+        for _ in range(30):
+            mid = 0.5 * (lo + hi)
+            lo, hi = (mid, hi) if ok(np.exp(mid)) else (lo, mid)
+        out.append([n, float(np.exp(lo))])
+    return out
+
+
+def fixed_budget_table(cases: dict, budgets=(8192, 100_000)) -> list[dict]:
+    """Table C: relative error of every method at a fixed budget of queries (the brief's metric).
+    Brief samplers sqrt(base / N) (Sobol: its measured curve); RB-MC sd / sqrt(N - pilot);
+    IQAE methods: their measured curves (monotone envelope, log-log, slope -1 past the end).
+    None = not run, or the budget is below the method's first step; 0 = exact."""
+    from analysis.figures import by_kind, single
+
+    def curve_at(c, N):
+        x, y = np.array(c[0], float), np.maximum.accumulate(np.maximum(np.array(c[1], float), 1e-12)[::-1])[::-1]
+        if N < x[0]:
+            return None
+        if N >= x[-1]:
+            return float(y[-1] * x[-1] / N)
+        return float(np.exp(np.interp(np.log(N), np.log(x), np.log(y))))
+
+    rows = []
+    uses = [("ADB, 2 countries", by_kind(cases["adb"])), ("Central Asia, 5", by_kind(cases["five"]))]
+    uses += [(f"40 countries, level {lv}", by_kind(cases["forty"], lv)) for lv in range(3)]
+    uses += [("40 countries, T = 50%", single(cases["forty"]))]
+    for name, rs in uses:
+        for r in rs:
+            if name.endswith("T = 50%") and r["kind"] not in ("tail", "stop"):
+                continue
+            for N in budgets:
+                e = {m: float(np.sqrt(r["base"][m] / N)) for m in ("Monte Carlo", "stratified", "importance")}
+                x, y = r["sobol"]
+                e["Sobol"] = curve_at([x, y], N) if y[-1] < 0.8 else None
+                e["RB-MC"] = 0.0 if r["sd"] is None else (float(r["sd"] / np.sqrt(N - r["pilot"])) if N > r["pilot"] else None)
+                for k, m in (("one", "IQAE one"), ("split", "IQAE split"), ("rb_iqae", "RB+IQAE")):
+                    e[m] = curve_at(r[k], N) if k in r else None
+                rows.append(dict(portfolio=name, target=r["target"], kind=r["kind"], value=r["value"], budget=N, error=e))
+    return rows
+
+
+def refresh_rb_seconds(forty: list[dict]) -> None:
+    """RB+IQAE time from its own loader (all_cases.rb_iqae_seconds), also for runs made before
+    the fix (they costed it with the split loader's T gates)."""
+    from analysis.compare.all_cases import rb_iqae_seconds
+
+    for r in forty:
+        if "rb_iqae" in r.get("seconds", {}) and "strata" in r and len(r["kmax"]["0.05"]) > 2:
+            r["seconds"]["rb_iqae"] = rb_iqae_seconds(r, 40, 5, 40)
 
 
 def collect(out: Path) -> dict:
@@ -160,6 +246,7 @@ def collect(out: Path) -> dict:
     if cases:
         data["cases"] = cases
     if "forty" in cases:
+        refresh_rb_seconds(cases["forty"])
         data.update({k: v for k, v in shock_split_keys(cases["forty"]).items() if v})  # older runs have no strata
     if (v := _read(out, "all_cases_robust")) is not None:
         data["robust7"] = v
@@ -168,6 +255,8 @@ def collect(out: Path) -> dict:
     border = _read(out, "limits_border")
     if border is not None and {"adb", "five", "forty"} <= set(cases):
         data.update(regime_keys(border, cases))
+    if {"adb", "five", "forty"} <= set(cases):
+        data["budget_table"] = fixed_budget_table(cases)
     return data
 
 

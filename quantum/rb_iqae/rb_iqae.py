@@ -194,7 +194,7 @@ def costs(
 ) -> tuple[float, dict[float, tuple[float, float, float]]]:
     """p and, per relative error, queries of (RB-MC, RB+IQAE, plain split) for target i."""
     p = W @ a[:, i]
-    q = ~L & (W > 1e-4 * p) & (a[:, i] > 0)
+    q = ac.kept(W, a[:, i], L)
     known = W[L] @ a[L, i]
     rw, amp, fixed, _ = ac.rb_iqae_parts(W, a[:, i], lo[:, i], hi[:, i], L)  # RB+IQAE: mean inside [lo, hi]
     rb_iqae = ac.iqae_curve(rw, amp, fixed, fixed + rw @ amp, reps, seed)

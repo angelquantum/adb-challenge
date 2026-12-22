@@ -54,3 +54,25 @@ def t_count(n: int, w: int, K: int, kmax: int, quarters: int = 4, rain: bool = F
     t = rotations * 3 * np.log2(1 / delta_s) + 4 * toffoli
     qubits = 2 * K + 6 + 7 * n + 2 * bits + 1 + (1 + n if rain else 0)
     return t, rotations, toffoli, qubits
+
+
+def t_count_rb(n: int, w: int, K: int, kmax: int, patterns: int) -> tuple[float, int, int, int]:
+    """T gates, rotations, Toffolis and logical qubits of one call of the RB+IQAE loader U_S
+    (figure 13): land the shocks, count hits per country, histogram of hit counts, look-up R_y
+    on the flag. No payout registers, no adder, no rain qubits: payouts and rain are averaged
+    inside f(pattern), which the look-up loads.
+    Shocks as t_count (2 qubits, 3 rotations per source). Per country a 3-bit hit counter
+    (w additions, computed and undone, 3 Toffolis each) sorted into the histogram: how many
+    countries were hit 1, 2, 3 and 4+ times, 4 registers of ceil(log2(n + 1)) bits, one
+    controlled increment of about bits + 2 Toffolis per country and bin. Look-up: unary
+    iteration over the `patterns` histograms the shocks can leave (4 T each, loaded and
+    unloaded) writes the angle into b bits, b from the same rotation budget as t_count; a
+    phase-gradient addition (2b Toffolis) turns it into R_y on the flag."""
+    rotations = 3 * K + 1
+    delta_s = 1e-3 / (rotations * (2 * kmax + 1))
+    b = int(np.ceil(np.log2(1 / delta_s)))  # angle bits
+    bits = int(np.ceil(np.log2(n + 1)))  # one histogram bin
+    toffoli = n * (2 * 3 * w + 4 * (bits + 2)) + 2 * b
+    t = 3 * K * 3 * np.log2(1 / delta_s) + 4 * toffoli + 2 * 4 * patterns
+    qubits = 2 * K + 3 * n + 4 * bits + 1 + 2 * b + int(np.ceil(np.log2(max(patterns, 2))))
+    return t, rotations, toffoli, qubits

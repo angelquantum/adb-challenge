@@ -23,7 +23,7 @@ from pathlib import Path
 import numpy as np
 from scipy.stats import poisson, qmc
 
-from analysis.compare.common import BRIEF, budget_for, estimates_by_budget
+from analysis.compare.common import BRIEF, budget_for, estimates_by_budget, kept
 from analysis.model import limits, model_a
 from analysis.model.model_a import (
     SUBLIMIT_USD,
@@ -38,7 +38,7 @@ from analysis.model.model_a import (
 )
 from analysis.model.overlap import family, landings, loss_pmf, max_shocks
 from quantum.portfolio import rain_of
-from quantum.resources import t_count
+from quantum.resources import t_count, t_count_rb
 from quantum.stratified.iqae import ideal, queries_for
 
 RELS = [0.05, 0.01, 0.001]
@@ -46,9 +46,12 @@ UNIT = SUBLIMIT_USD / Q
 BUDGETS = np.unique((2 ** np.arange(8, 22.01, 0.5)).astype(int))
 T_RATE = 1e6  # logical T gates per second (as corner.py); "split100" = 100 times faster
 
-# 40 countries: three levels of rarity, about 1 in 2-4 thousand, 100 thousand, 15 million.
+# 40 countries: three levels of rarity, P about 1e-3, 1e-5 and 1e-7 per question (earthquake and
+# rain, layout 0, from the robustness grid); joint payment stays near 1.5% at any k (the shared
+# rain event), so its levels are open (FIGURE_CHANGES.md, decision E1).
 # T = loss threshold share, pay / full = "at least this many countries pay / are exhausted".
-LEVELS = [dict(T=0.3, pay=20, full=10), dict(T=0.4, pay=25, full=13), dict(T=0.5, pay=30, full=17)]
+LEVELS = [dict(T=0.3, pay=20, full=5), dict(T=0.45, pay=25, full=9), dict(T=0.55, pay=30, full=13)]
+SINGLE = [dict(T=0.5)]  # T = 50% of the total limit, for the single-level figures 6 and 8 (A1)
 GRID = dict(  # the whole range of rarity, for the robustness test
     T=[0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5], pay=[14, 17, 20, 23, 25, 27, 30], full=[6, 8, 9, 10, 11, 13, 15, 17])
 
@@ -247,10 +250,10 @@ def iqae_curve(weights, amps, fixed: float, p: float, reps: int, seed: int) -> l
 
 
 def quantum_parts(weights: np.ndarray, amps: np.ndarray, listed: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, float]:
-    """Split cases into IQAE ones (not listed, not negligible) and the exactly known part.
-    Returns their weights, amplitudes, the known part, and the total p."""
+    """Split cases into IQAE ones (common.kept: not listed, not negligible) and the exactly
+    known part. Returns their weights, amplitudes, the known part, and the total p."""
     p = weights @ amps
-    keep = ~listed & (weights > 1e-4 * p) & (amps > 0)
+    keep = kept(weights, amps, listed)
     return weights[keep], amps[keep], (weights * amps)[listed].sum(), p
 
 
@@ -263,7 +266,7 @@ def rb_iqae_parts(
     known. Returns the IQAE weights and amplitudes, the known part, and p."""
     p, width = weights @ amps, hi - lo
     known = listed | (width <= 1e-15)
-    keep = ~known & (weights > 1e-4 * p) & (amps > 0)
+    keep = ~known & kept(weights, amps, listed)
     amp = np.clip((amps - lo)[keep] / width[keep], 1e-12, 1 - 1e-12)
     return weights[keep] * width[keep], amp, (weights * amps)[known].sum() + weights[keep] @ lo[keep], p
 
@@ -468,7 +471,7 @@ def forty_countries(
     _, mu, q, own, G = family(n, size, shared, r, TERM_YEARS)
     A, rng = limits.groups("mixed", n, size, seed), np.random.default_rng(seed)
     K, rain = len(A), rain_of(average_portfolio(terms, n)) if rain else None
-    targets = forty_targets(n, LEVELS, 0.0 if rain is None else rain[2])
+    targets = forty_targets(n, LEVELS + SINGLE, 0.0 if rain is None else rain[2])
     ref = reference(A, mu, G, targets, rng, rain=rain)
     W, mean, square, sd = (np.array([x[k] for x in ref]) for k in ("weight", "mean", "square", "sd"))
     listed = np.array([x["listed"] for x in ref])
@@ -502,6 +505,8 @@ def forty_countries(
         row["seconds"] = seconds_to(row, per_path, n, size, K, rain is not None)
         share = None if tg[1] is None or tg[0] not in ("tail", "stop") else tg[1] / (n * Q)  # T as a share of all sub-limits
         row["strata"] = dict(S=[x["S"] for x in ref], W=W, a=mean[:, i], T=share, listed=listed, scale=tg[2])  # P(S), E[target | S]
+        if "rb_iqae" in row["seconds"]:
+            row["seconds"]["rb_iqae"] = rb_iqae_seconds(row, n, size, K)
         rows.append(row)
     show("40 countries in groups of 5" + ("" if rain is None else ", earthquake + rain"), rows)
     print(f"  chance that all {n} are exhausted: {W @ np.array([_all_full(A, mu, G, x['S'], rng, rain) for x in ref]):.0e}")
@@ -516,9 +521,22 @@ def seconds_to(row: dict, per_path: float, n: int, size: int, K: int, rain: bool
     one = q["IQAE one"] * t_count(n, size, K, k_one, rain=rain)[0] / T_RATE
     split = q["IQAE split"] * t_count(n, size, K, k_split, rain=rain)[0] / T_RATE
     out = dict(mc=per_path * row["base"]["Monte Carlo"] / rel**2, one=one, split=split, split100=split / 100, rb=row["rb_seconds"])
-    if q.get("RB+IQAE") is not None and len(row["kmax"][str(rel)]) > 2:  # same circuits as split, other weights
-        out["rb_iqae"] = q["RB+IQAE"] * t_count(n, size, K, row["kmax"][str(rel)][2], rain=rain)[0] / T_RATE
+    if q.get("RB+IQAE") is not None and len(row["kmax"][str(rel)]) > 2:  # replaced by rb_iqae_seconds once strata are known
+        out["rb_iqae"] = np.nan
     return out
+
+
+def rb_iqae_seconds(row: dict, n: int, size: int, K: int, rel: float = 0.05) -> float:
+    """Time of RB+IQAE to `rel`: its queries x the T gates of its own loader U_S
+    (quantum.resources.t_count_rb, at its own deepest power) / T_RATE. Every call is costed
+    at the largest shock count it runs on (the most histograms to look up): an upper bound."""
+    from quantum.rb_iqae.rb_iqae import patterns
+
+    st = row["strata"]
+    W, a, listed = np.asarray(st["W"], float), np.asarray(st["a"], float) / st["scale"], np.asarray(st["listed"], bool)
+    S = np.asarray(st["S"])[kept(W, a, listed)]
+    m = len(patterns(int(S.max()), n, size)) if len(S) else 1
+    return float(row["queries"][str(rel)]["RB+IQAE"] * t_count_rb(n, size, K, row["kmax"][str(rel)][2], m)[0] / T_RATE)
 
 
 def _all_full(A: np.ndarray, mu: float, G: np.ndarray, S: int, rng: np.random.Generator, rain: Rain | None = None) -> float:

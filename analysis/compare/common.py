@@ -9,6 +9,15 @@ from quantum.iqae import Iqae
 from quantum.stratified.iqae import SHOTS, ideal, one_case
 
 BRIEF = ("Monte Carlo", "Sobol", "stratified", "importance")  # the brief's four samplers
+KEEP = 1e-4  # a shock count S is kept if P(S) a_S >= KEEP x P(event)
+
+
+def kept(weights: np.ndarray, amps: np.ndarray, listed: np.ndarray) -> np.ndarray:
+    """The one rule for which shock counts S an IQAE method runs on (figures 6, 13, 14 and the
+    code): not listed exactly, and P(S) a_S >= KEEP x P(event), P(event) = sum_S P(S) a_S.
+    The ones dropped add at most (number dropped) x KEEP to the relative error."""
+    weights, amps = np.asarray(weights, float), np.asarray(amps, float)
+    return ~np.asarray(listed, bool) & (weights * amps >= KEEP * (weights @ amps)) & (amps > 0)
 
 
 def budget_for(budgets: np.ndarray, rmse: np.ndarray, rel: float) -> float:

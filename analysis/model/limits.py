@@ -5,11 +5,15 @@ payout sizes unchanged, so f raises each country's own risk) and layout ("neighb
 groups of w neighbours on a ring; "mixed": irregular groups of w, as quakes group countries
 by fault and floods by river). Each country is in w groups in both layouts.
 
-Exact = story merging: walk through the groups, keep one entry per hit record of the
-countries that can still be hit, merge equal records, and close countries with no group
-left into the running total. Neglected probability <= DELTA, ten times below the harness
-floor. "Breaks" = more than `budget` seconds (60 = harness limit), MAX_STATES entries or out of
-memory. run_border also measures the faster exact solver of quantum/rb_iqae (listing).
+Map (run): exact = the faster of two solvers: the compiled listing of quantum/rb_iqae (every
+way the shared shocks land, merged by hit vector, then by pattern: fast with few shocks) and
+story merging (merged_exact: fast on narrow country-shock graphs). "Breaks" = both take more
+than `budget` seconds (60 = the harness deadline); their state caps (rb_iqae.MAX_STATES,
+MAX_STATES here) are memory guards. Each cell also gets the treewidth of its country-shock graph and the cost of a
+standard exact method, 5^treewidth; a brute-force cross-check on small portfolios is written to
+limits_check.json. Story merging (merged_exact: walk through the groups, keep one entry per hit
+record of the open countries, merge equal records) stays for run_border. Neglected probability
+<= DELTA, ten times below the harness floor.
 MC time = paths for the harness tolerance on every target, and for a 1-in-a-million loss.
 """
 
@@ -258,6 +262,61 @@ def run_border(
     return result
 
 
+# ---------------------------------------------------------------- treewidth
+def treewidth(A: np.ndarray) -> int:
+    """Upper bound on the treewidth of the country-shock graph, moralised: one node per shock
+    group (its count, 5 values: 0..4+), an edge where two groups share a country (a country's
+    payout depends on all its groups together). networkx min-fill-in heuristic. A standard
+    exact method (variable elimination, junction tree) costs about 5^treewidth."""
+    import networkx as nx
+    from networkx.algorithms.approximation import treewidth_min_fill_in
+
+    share = (A @ A.T) > 0
+    g = nx.Graph()
+    g.add_nodes_from(range(len(A)))
+    g.add_edges_from((i, j) for i, j in zip(*np.nonzero(np.triu(share, 1))))
+    return int(treewidth_min_fill_in(g)[0])
+
+
+def brute_force(A: np.ndarray, mu: float, G: np.ndarray, targets: dict, rain: Rain | None) -> np.ndarray:
+    """Every target by plain enumeration of every group's shock count (0, 1, 2, 3, 4+: a
+    country hit 4 times is capped, so 4+ is exact). 5^K rows: small portfolios only."""
+    from analysis.compare import all_cases as ac
+
+    K = len(A)
+    pj = np.r_[poisson.pmf(np.arange(Q), mu), poisson.sf(Q - 1, mu)]
+    total = np.zeros(len(targets))
+    for start in range(0, (Q + 1) ** K, 50_000):
+        idx = np.arange(start, min(start + 50_000, (Q + 1) ** K))
+        counts = (idx[:, None] // (Q + 1) ** np.arange(K)) % (Q + 1)
+        hits = np.minimum(counts @ A, Q)
+        total += pj[counts].prod(axis=1) @ ac.moments(hits, G, targets, rain)[0]
+    return total
+
+
+def cross_check(terms: dict, cells=(("neighbours", 8, 2), ("mixed", 8, 2), ("neighbours", 8, 3), ("mixed", 7, 3)),
+                f: float = 3.0, share: float = 0.5, seed: int = 0) -> list[dict]:
+    """The listing solver against brute force on small portfolios (rain on): largest
+    difference per cell, which must stay below the listing's neglected probability DELTA."""
+    from analysis.compare import all_cases as ac
+    from quantum.rb_iqae.rb_iqae import exact_by_listing
+
+    rows = []
+    for layout, n, w in cells:
+        _, mu, _, _, G = family(n, w, share, contract_rates(terms, ["average"])[0] * f, TERM_YEARS)
+        A, rain = groups(layout, n, w, seed), rain_of(average_portfolio(terms, n))
+        tg = {"loss": ac.target("loss", None, n, rain[2]), "tail": ac.target("tail", 0.5 * n * Q, n, rain[2]),
+              "stop": ac.target("stop", 0.5 * n * Q, n, rain[2])}
+        scale = np.array([t[2] or 1.0 for t in tg.values()])
+        listed = exact_by_listing(A, mu, G, tg, rain, budget=np.inf)[0] / scale
+        brute = brute_force(A, mu, G, tg, rain) / scale
+        diff = float(np.abs(listed - brute).max())
+        print(f"  cross-check {layout}, n = {n}, w = {w}: listing - brute force = {diff:.1e} (DELTA = {DELTA:g})"
+              f" -> {'pass' if diff <= DELTA else 'FAIL'}", flush=True)
+        rows.append(dict(layout=layout, n=n, w=w, f=f, listing=listed.tolist(), brute=brute.tolist(), max_diff=diff))
+    return rows
+
+
 def run(
     data_dir: Path, out: Path, ns: list[int] = (20, 40), ws: list[int] = (2, 3, 5, 10),
     fs: list[float] = (1, 3, 10), share: float = 0.5, budget: float = 60.0, paths: int = 200_000,
@@ -272,36 +331,54 @@ def run(
     years, names = TERM_YEARS, target_names()
     terms = json.loads((data_dir / "adb_terms.json").read_text())
     base = contract_rates(terms, ["average"])[0]
-    pick = [names.index(x) for x in names if x.startswith(("expected", "exceed", "stop"))]
+
+    from analysis.compare import all_cases as ac  # both import this module
+    from quantum.rb_iqae.rb_iqae import exact_by_listing
 
     rows = []
     for layout in ("neighbours", "mixed"):
         for n in ns:
             rain = rain_of(average_portfolio(terms, n)) if with_rain else None
-            print(f"\n{layout}, n = {n}, s = {share}, {'earthquake + rain' if with_rain else 'earthquake only'}")
-            print(f"{'f':>4} {'pay/yr':>7} {'w':>3} {'entries':>8} {'exact s':>8} {'P(loss>50%)':>12} {'MC s':>7} {'MC rare s':>9} {'|z|':>5}", flush=True)
+            lim = 0.0 if rain is None else rain[2]
+            tg = {"loss": ac.target("loss", None, n, lim), "tail": ac.target("tail", 0.5 * n * Q, n, lim)}
+            print(f"\n{layout}, n = {n}, s = {share}, {'earthquake + rain' if with_rain else 'earthquake only'}; exact = compiled listing")
+            print(f"{'f':>4} {'pay/yr':>7} {'w':>3} {'tw':>3} {'5^tw':>8} {'exact s':>8} {'P(loss>50%)':>12} {'MC s':>7} {'MC rare s':>9} {'|z|':>5}", flush=True)
             for f in fs:
                 r = base * f
                 for w in ws:
                     _, mu, q, own, G = family(n, w, share, r, years)
                     A = groups(layout, n, w, seed)
+                    tw = treewidth(A)
                     t0 = time.perf_counter()
-                    try:
-                        dist, peak = merged_exact(A, mu, G, budget)
-                        sec, ex = time.perf_counter() - t0, loss_targets(dist, n, rain)
-                    except TooHard:
-                        dist, peak, sec, ex = None, None, None, None
+                    try:  # breaks = past the 60 s harness deadline (or the listing's memory guard)
+                        ex = exact_by_listing(A, mu, G, tg, rain, budget)[0]
+                        t_list = time.perf_counter() - t0
+                    except (TooHard, MemoryError):
+                        t_list, ex = None, None
+                    t0 = time.perf_counter()
+                    try:  # story merging: fast on narrow graphs (small treewidth), where listing has too many cases
+                        dist, entries = merged_exact(A, mu, G, budget)
+                        t_merge = time.perf_counter() - t0
+                        if ex is None:
+                            ex = loss_targets(dist, n, rain)[[0, 2]]  # expected loss, P(loss > 50%)
+                    except (TooHard, MemoryError):
+                        t_merge, entries = None, None
+                    done = [(t, nm) for t, nm in ((t_list, "listing"), (t_merge, "merging")) if t is not None]
+                    sec, solver = min(done) if done else (None, None)
                     est, se, t_mc, t_rare, floor = mc_time(A, mu, q, own, years, paths, seed + 1, rain)
-                    z = None
-                    if ex is not None:  # check exact against MC on targets above the harness floor
-                        ok = (ex >= floor[pick]) & (se[pick] > 0)
-                        z = float(np.abs((est[pick] - ex)[ok] / se[pick][ok]).max())
-                    p50 = ex[2] if ex is not None else est[names.index("exceed_50%")]
-                    print(f"{f:>4g} {1 - np.exp(-r.sum()):>7.0%} {w:>3} "
-                          + (f"{peak:>8,} {sec:>8.2f}" if ex is not None else f"{'-':>8} {'BREAKS':>8}")
+                    z, i50 = None, names.index("exceed_50%")
+                    if ex is not None:  # check exact against MC: expected loss and P(loss > 50%)
+                        ok = (ex >= floor[[0, i50]]) & (se[[0, i50]] > 0)
+                        z = float(np.abs((est[[0, i50]] - ex)[ok] / se[[0, i50]][ok]).max()) if ok.any() else None
+                    p50 = ex[1] if ex is not None else est[i50]
+                    print(f"{f:>4g} {1 - np.exp(-r.sum()):>7.0%} {w:>3} {tw:>3} {5.0**tw:>8.1e} "
+                          + (f"{sec:>8.2f}" if ex is not None else f"{'BREAKS':>8}")
                           + f" {f'{p50:.2g}' if p50 >= 10 * DELTA else '<1e-4':>12} {t_mc:>7.2f} {t_rare:>9.0f} " + (f"{z:>5.1f}" if z is not None else f"{'-':>5}"), flush=True)
-                    rows.append(dict(layout=layout, n=n, f=f, w=w, s=share, entries=peak, exact_seconds=sec,
-                                     p_exceed_50=float(p50), mc_seconds=float(t_mc), mc_rare_seconds=float(t_rare), z=z))
+                    rows.append(dict(layout=layout, n=n, f=f, w=w, s=share, solver=solver, exact_seconds=sec, list_seconds=t_list,
+                                     merge_seconds=t_merge, entries=entries, treewidth=tw,
+                                     ve_cost=5.0**tw, p_exceed_50=float(p50), mc_seconds=float(t_mc), mc_rare_seconds=float(t_rare), z=z))
+    check = cross_check(terms, share=share, seed=seed)
     (out / "limits.json").write_text(json.dumps(rows, indent=2))
-    print(f"\nwrote {out}/limits.json")
+    (out / "limits_check.json").write_text(json.dumps(check, indent=2))
+    print(f"\nwrote {out}/limits.json and limits_check.json")
     return rows

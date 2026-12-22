@@ -20,6 +20,7 @@ from matplotlib.lines import Line2D  # noqa: E402
 from matplotlib.patches import Circle, FancyBboxPatch, Rectangle  # noqa: E402
 from matplotlib.ticker import FixedLocator, FuncFormatter, LogLocator, NullFormatter, NullLocator  # noqa: E402
 
+from analysis.compare.common import kept  # noqa: E402
 from analysis.figure_data import TIE  # noqa: E402
 
 WIDTH = 6.5
@@ -75,11 +76,48 @@ def percent(axis, ticks) -> None:
 
 
 def fmt(x: float) -> str:
-    """1 in ... labels: 590, 17k, 910k, 1.5M, 2B."""
+    """Short counts and gains: 590, 17k, 910k, 1.5M, 2B."""
     for d, u in ((1e9, "B"), (1e6, "M"), (1e3, "k")):
         if x >= d:
             return f"{float(f'{x / d:.2g}'):g}{u}"
     return f"{float(f'{x:.2g}'):g}"
+
+
+def fmt_p(p: float) -> str:
+    """A probability as mathtext, from the data (A4): 1.7e-3 -> 1.7 x 10^-3."""
+    e = int(np.floor(np.log10(p)))
+    m = p / 10**e
+    if round(m, 1) >= 10:  # 9.96e-4 -> 1.0 x 10^-3
+        m, e = m / 10, e + 1
+    return rf"${m:.1f}\times10^{{{e}}}$"
+
+
+def fmt_p_text(p: float) -> str:
+    """The same in plain text, for captions: 1.7e-3."""
+    return f"{p:.1e}".replace("e-0", "e-")
+
+
+def prob_axis(ax, ps) -> None:
+    """Rarity as a probability (A2): log x, rarer to the right, labelled at powers of ten
+    from 10^-1 to 10^-8 inside limits taken from the data (A3)."""
+    lo, hi = min(ps) / 2.5, max(ps) * 2.5
+    ax.set_xscale("log")
+    ax.set_xlim(hi, lo)
+    t = [10.0**-d for d in range(1, 13) if lo <= 10.0**-d <= hi]
+    if len(t) < 2:  # inside one decade: 2 and 5 as well
+        t = [v * 10.0**-d for d in range(1, 13) for v in (1, 2, 5) if lo <= v * 10.0**-d <= hi]
+    ax.xaxis.set_major_locator(FixedLocator(t))
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: rf"$10^{{{int(round(np.log10(v)))}}}$" if np.isclose(np.log10(v) % 1, 0)
+                                                else fmt_p(v)))
+    ax.xaxis.set_minor_locator(NullLocator())
+
+
+def data_ylim(ax, ys, pad: float = 3.0) -> tuple[float, float]:
+    """Log y limits from the data (A3): one factor `pad` beyond the extreme values."""
+    ys = np.asarray([y for y in np.ravel(ys) if np.isfinite(y) and y > 0], float)
+    lim = (ys.min() / pad, ys.max() * pad)
+    ax.set_ylim(*lim)
+    return lim
 
 
 def outside(fig: plt.Figure) -> list[str]:
@@ -100,6 +138,12 @@ def outside(fig: plt.Figure) -> list[str]:
             seen |= bool(inside.any())
             if ln.get_marker() not in ("None", None, "", " ") and len(x) and not inside.all():
                 bad.append(f"{ax.get_title(loc="left") or ax.get_title() or "panel"}: {int((~inside).sum())} marker(s) outside")
+        for col in ax.collections:  # scatter points
+            off = getattr(col, "get_offsets", lambda: np.empty((0, 2)))()
+            if len(off) and col.get_transform() is not None and col.get_offset_transform() == ax.transData:
+                x, y = np.asarray(off, float).T
+                if not ((x >= x0 * 0.999) & (x <= x1 * 1.001) & (y >= y0 * 0.999) & (y <= y1 * 1.001)).all():
+                    bad.append(f"{ax.get_title(loc="left") or ax.get_title() or "panel"}: scatter point outside")
         if not seen:
             bad.append(f"{ax.get_title(loc="left") or ax.get_title() or "panel"}: no data in view")
     return bad
@@ -108,9 +152,9 @@ def outside(fig: plt.Figure) -> list[str]:
 # ------------------------------------------------------------ Figure 1: method
 def fig_method(D: dict) -> plt.Figure:
     """Fig 1: flow chart of the method (exact, else split by shocks: RB-MC, IQAE, RB+IQAE)."""
-    fig = plt.figure(figsize=(WIDTH, 3.0))
+    fig = plt.figure(figsize=(WIDTH, 3.15))
     ax = fig.add_axes([0, 0, 1, 1])
-    ax.set(xlim=(0, 100), ylim=(0, 44))
+    ax.set(xlim=(0, 100), ylim=(-3, 44))
     ax.axis("off")
 
     def box(x, y, w, h, text, face="white", edge=DARK, color="black"):
@@ -123,8 +167,8 @@ def fig_method(D: dict) -> plt.Figure:
             ax.text((x0 + x1) / 2 + tx, (y0 + y1) / 2 + ty, text, fontsize=8, ha="center", va="center")
 
     box(0.5, 31, 19, 11, "Portfolio\ncountries, shocks,\ncontract terms")
-    box(28, 31, 21, 11, "Exact solver\nmerges equal cases\n(60 s limit)")
-    box(72, 31, 27, 11, "Exact answer\nADB bonds (2 countries)\nCentral Asia (5 countries)")
+    box(28, 31, 21, 11, "Exact solver: listing\nor story merging\n(60 s harness deadline)")
+    box(72, 31, 27, 11, "Exact answer\nADB bonds (2), Central Asia (5),\n40 countries in groups")
     arrow(20.2, 36.5, 27.3, 36.5)
     arrow(49.7, 36.5, 71.3, 36.5, "finishes in time", ty=2.2)
     box(28, 14, 21, 10.5, "Fix the number of\nshared shocks $S$;\n$P(S)$ by formula")
@@ -132,17 +176,19 @@ def fig_method(D: dict) -> plt.Figure:
     box(0.5, 14, 19, 10.5, "Few shocks:\nlist every case\nexactly", face="#EFEFEF")
     arrow(27.3, 19.2, 20.2, 19.2)
     box(56, 22.2, 24, 4.6, "Rao–Blackwell MC", face="#FBE3D3", edge=RB)
-    box(56, 15.6, 24, 4.6, "IQAE on $S$ shocks", face="#D6E3F3", edge=SPLIT)
+    box(56, 15.6, 24, 4.6, "IQAE split (on each $S$)", face="#D6E3F3", edge=SPLIT)
     box(56, 9.0, 24, 4.6, "Rao–Blackwell + IQAE", face="#D3EFE6", edge=RBQ)
     arrow(49.7, 21.0, 55.3, 24.5)
     arrow(49.7, 19.2, 55.3, 17.9)
     arrow(49.7, 17.4, 55.3, 11.3)
     ax.text(68, 27.8, "many shocks", fontsize=8, ha="center", va="bottom")
-    box(85, 14, 14, 10.5, "Fewest\nqueries\nwins")
+    box(85, 14, 14, 10.5, "Fewest\nqueries:\nRB-MC, IQAE\nsplit or\nRB+IQAE", )
     arrow(80.7, 24.5, 84.3, 21.5)
     arrow(80.7, 17.9, 84.3, 19.2)
     arrow(80.7, 11.3, 84.3, 16.5)
     box(28, 1, 71, 6.2, "Estimate with error, queries used, method chosen")
+    ax.text(63.5, -0.4, "strata run in parallel on separate processors (distributed by shock count)", fontsize=7.5, ha="center",
+            va="top", color=DARK, style="italic")
     arrow(92, 13.3, 92, 7.9)
     ax.plot([10, 10], [13.3, 4.1], color=DARK, lw=1)
     arrow(10, 4.1, 27.3, 4.1)
@@ -182,7 +228,7 @@ def fig_dependence(D: dict) -> plt.Figure:
     for x, v in zip((1, 2, 3), 100 * n):
         ax.text(x, v + 2, f"{v:.0f}%" if v > 1 else f"{v:.1f}%", ha="center", fontsize=8)
     ax.set(xticks=[1, 2, 3], xlim=(0.35, 3.65), ylim=(0, 100), xlabel="Countries hit")
-    ax.set_ylabel("Damaging earthquakes (%)", labelpad=2)
+    ax.set_ylabel("Share of events that hit\nat least one country (%)", labelpad=2)
     ax.tick_params(axis="x", length=0)
     ax.grid(axis="x", visible=False)
     ax.set_title("(b) Countries per event")
@@ -199,56 +245,78 @@ def fig_dependence(D: dict) -> plt.Figure:
     ax.xaxis.set_major_locator(FixedLocator([50, 100, 200, 400]))
     ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
     ax.xaxis.set_minor_locator(NullLocator())
-    ax.set(xlabel="Loss counted as a hit (USD million)", ylabel="Correlation")
+    ax.set(xlabel="Loss that counts as a hit (USD m)", ylabel="Correlation $\\rho$")
     ax.set_title("(c) Correlation against loss size")
     return fig
 
 
 # ------------------------------------------------------- Figure 3: calibration
-TARGET_NAME = {"two_plus_attached": "Two or more pay", "exceed_30%": "Loss > 30%", "exceed_50%": "Loss > 50%",
-               "exceed_80%": "Loss > 80%", "stop_loss_usd_50%": "Stop-loss at 50%", "all_exhausted": "All exhausted"}
+TARGET_NAME = {"expected_loss_usd": "Expected loss", "two_plus_attached": "Two or more pay", "exceed_30%": "Loss > 30%",
+               "exceed_50%": "Loss > 50%", "exceed_80%": "Loss > 80%", "stop_loss_usd_50%": "Stop-loss at 50%",
+               "all_exhausted": "All exhausted"}
+# relative noise of the catalogue value where few catalogue events make it (16 Dec note); "–" elsewhere
+CATALOGUE_NOISE = {"exceed_80%": 0.14, "all_exhausted": 0.21}
+
+
+def calibration_table(D: dict) -> list[list[str]]:
+    """Fig 3 table: per target, catalogue value, pair-model and class-model error (model /
+    catalogue - 1), catalogue / independent, catalogue noise."""
+
+    def value(k, v):
+        if "usd" in k:
+            return f"USD {v / 1e6:.1f}m" if v >= 1e6 else f"USD {float(f'{v:.3g}'):,.0f}"
+        return f"{100 * v:.3g}%" if v >= 1e-4 else f"{v:.1e}".replace("e-0", "e-")
+
+    pr, cl = D["model_a_pairs"], D["model_a_classes"]
+    def err(d, k):
+        e = 100 * (d[k]["model_a"] / d[k]["catalogue"] - 1)
+        return "0%" if abs(e) < 0.05 else f"{e:.1f}%".replace("-", "−")
+
+    rows = []
+    for k, nm in TARGET_NAME.items():
+        ratio = pr[k]["catalogue"] / pr[k]["independent"]
+        noise = f"±{100 * CATALOGUE_NOISE[k]:.0f}%" if k in CATALOGUE_NOISE else "–"
+        rows.append([nm, value(k, pr[k]["catalogue"]), err(pr, k), err(cl, k), f"{ratio:.2f}", noise])
+    return rows
 
 
 def fig_calibration(D: dict) -> plt.Figure:
-    """Fig 3: model against data, before/after calibration."""
+    """Fig 3: (a) joint hits against data before/after calibration; (b) the contract targets
+    of both models against the catalogue (table)."""
     fig = plt.figure(figsize=(WIDTH, 2.6))
     P = D["pairs"]
     o = np.argsort(P["z0"])
     y = np.arange(len(o))
-    ax = fig.add_axes([0.10, 0.17, 0.27, 0.64])
+    ax = fig.add_axes([0.10, 0.17, 0.25, 0.64])
     ax.axvspan(-3, 3, color="#EDEDED", zorder=0)
     z0, z1 = np.array(P["z0"])[o], np.array(P["z1"])[o]
     ax.hlines(y, z0, z1, color=LIGHT, lw=1.2, zorder=1)
     ax.plot(z0, y, "o", mfc="white", mec=DARK, ms=5, label="before")
     ax.plot(z1, y, "o", color=SPLIT, ms=4.5, label="after")
     ax.set_yticks(y, [P["names"][i] for i in o])
-    ax.set(xlabel="Joint hits, model − data (σ)", xlim=(-3.6, 7), ylim=(-0.6, 9.6), xticks=[-3, 0, 3, 6])
+    zz = np.r_[z0, z1]
+    ax.set(xlabel="Joint hits, (model − data)/$\\sqrt{\\mathrm{model}}$", xlim=(min(-3.6, zz.min() - 0.6), max(4, zz.max() + 0.8)),
+           ylim=(-0.6, len(o) - 0.4), xticks=[-3, 0, 3, 6])
     ax.set_title("(a) Joint hits against data", x=-0.36)
     ax.legend(loc="lower right", handletextpad=0.1, borderpad=0.1)
 
-    names = list(TARGET_NAME)[::-1]
-    y = np.arange(len(names))
-    pr, cl = D["model_a_pairs"], D["model_a_classes"]
-    err = lambda d, k: 100 * (d[k]["model_a"] / d[k]["catalogue"] - 1)
-    ax2 = fig.add_axes([0.545, 0.17, 0.2, 0.64])
-    ax2.axvline(0, color=DARK, lw=0.8)
-    c, p = [err(cl, k) for k in names], [err(pr, k) for k in names]
-    ax2.hlines(y, c, p, color=LIGHT, lw=1.2, zorder=1)
-    ax2.plot(c, y, "o", mfc="white", mec=DARK, ms=5, label="classes")
-    ax2.plot(p, y, "o", color=SPLIT, ms=4.5, label="pair shocks")
-    ax2.set_yticks(y, [TARGET_NAME[k] for k in names])
-    ax2.set(xlabel="Model error (%)", xlim=(-66, 8), ylim=(-0.6, 6.2))
-    ax2.set_title("(b) Contract-model error", x=-0.5)
-    ax2.legend(loc="upper left", bbox_to_anchor=(0.0, 1.0), handletextpad=0.1, borderpad=0.1)
-
-    ax3 = fig.add_axes([0.805, 0.17, 0.185, 0.64])
-    ratio = [pr[k]["catalogue"] / pr[k]["independent"] for k in names]
-    ax3.axvline(1, color=DARK, lw=0.8)
-    ax3.hlines(y, 1, ratio, color=LIGHT, lw=1.2)
-    ax3.plot(ratio, y, "o", color=DARK, ms=4.5)
-    ax3.set_yticks(y, [])
-    ax3.set(xlabel="Real ÷ independent", xlim=(0.7, 5.4), ylim=(-0.6, 6.2), xticks=[1, 3, 5])
-    ax3.set_title("(c) Effect of dependence")
+    ax = fig.add_axes([0.43, 0.10, 0.565, 0.78])
+    ax.axis("off")
+    heads = ["Target", "Catalogue", "Pair\nmodel", "Class\nmodel", "Catalogue ÷\nindependent", "Catalogue\nnoise"]
+    t = ax.table(cellText=calibration_table(D), colLabels=heads, loc="upper center", cellLoc="center",
+                 colWidths=[0.24, 0.19, 0.12, 0.12, 0.19, 0.14], bbox=[0, 0, 1, 0.97])
+    t.auto_set_font_size(False)
+    t.set_fontsize(7.5)
+    for (i, j), c in t.get_celld().items():
+        c.set_edgecolor("#CCCCCC")
+        c.set_linewidth(0.4)
+        if i == 0:
+            c.set_text_props(fontsize=7)
+            c.set_facecolor("#F3F3F3")
+        if j == 0:
+            c.set_text_props(ha="left")
+            c.PAD = 0.04
+    ax.set_title("(b) Contract targets: model error against the catalogue", x=0.0)
     return fig
 
 
@@ -259,8 +327,6 @@ def fig_overlap(D: dict) -> plt.Figure:
     for s, c, lw in (("0.5", SPLIT, 2), ("0.05", MONO, 1.5)):
         x, y = np.array([p for p in D["overlap_exact"][s] if p[1] is not None], float).T
         ax.plot(x, y, "-o", color=c, ms=3.5, lw=lw)
-    ax.text(13.2, 0.016, "50% of shocks shared", color=SPLIT, fontsize=8, ha="right", va="bottom")
-    ax.text(12.5, 8e-5, "5% shared", color="#3F86C6", fontsize=8, ha="left", va="top")
     ax.set_yscale("log")
     ax.set(xlabel="Countries hit by each shock", ylabel="P(loss > 50%)", ylim=(2e-10, 0.3), xticks=[1, 5, 10, 15, 20])
     pow10(ax.yaxis, 2)
@@ -270,105 +336,133 @@ def fig_overlap(D: dict) -> plt.Figure:
         ax2.plot(*zip(*r), "-o", color=c, ms=3.5, lw=lw)
     ax2.set_yscale("log")
     ax2.set(xlabel="Countries hit by each shock", ylabel="Cases the exact solver lists", ylim=(1.5, 3e6), xticks=[1, 5, 10, 15, 20])
-    ax2.text(9.5, 2.5e4, "50% shared", color=SPLIT, fontsize=8, va="bottom")
-    ax2.text(5.2, 3.2e3, "5% shared", color="#3F86C6", fontsize=8, va="bottom")
     pow10(ax2.yaxis, 1)
     ax2.yaxis.set_major_locator(FixedLocator([1e1, 1e2, 1e3, 1e4, 1e5, 1e6]))
     ax2.yaxis.set_major_formatter(FuncFormatter(lambda v, _: {1e1: "10", 1e2: "100", 1e3: "1k", 1e4: "10k", 1e5: "100k", 1e6: "1M"}[v]))
     ax2.set_title("(b) Work for the exact solver")
+    fig.legend(handles=[Line2D([], [], color=c, lw=lw, marker="o", ms=3.5, label=f"$s$ = {t} of each country's paying quakes are shared")
+                        for c, lw, t in ((SPLIT, 2, "50%"), (MONO, 1.5, "5%"))],
+               loc="upper center", bbox_to_anchor=(0.5, 0.0), ncol=2, columnspacing=1.5, handlelength=2.2)
     return fig
 
 
 # ------------------------------------------------------- Figure 5: exact limits
 def fig_limits(D: dict) -> plt.Figure:
-    """Fig 5: exact solver time over (w, frequency, layout); where it breaks."""
-    fig, axes = plt.subplots(2, 2, figsize=(WIDTH, 3.4), gridspec_kw=dict(wspace=0.14, hspace=0.34, left=0.1, right=0.86, bottom=0.13, top=0.9))
-    ws, fs = [2, 3, 5, 10], [1, 3, 10]
-    lab = {1: "4%", 3: "11%", 10: "33%"}
-    cell = {(r["layout"], r["n"], r["f"], r["w"]): r["exact_seconds"] for r in D["limits"]}
+    """Fig 5: exact solver time over (w, frequency, layout); where it breaks (over 60 s).
+    Cells are shaded by the cost of a standard exact method, 5^treewidth of the country-shock
+    graph (when the data has it; older runs: shaded by measured time)."""
+    rows = D["limits"]
+    fig, axes = plt.subplots(2, 2, figsize=(WIDTH, 3.6), gridspec_kw=dict(wspace=0.14, hspace=0.42, left=0.1, right=0.86, bottom=0.13, top=0.9))
+    ws, fs = sorted({r["w"] for r in rows}), sorted({r["f"] for r in rows})
+    rate = D.get("regime", {}).get("rate")
+    lab = {f: (f"{100 * (1 - np.exp(-rate * f)):.0f}%" if rate else f"f = {f:g}") for f in fs}
+    cell = {(r["layout"], r["n"], r["f"], r["w"]): r for r in rows}
+    tw = all("treewidth" in r for r in rows)
     cmap = plt.get_cmap("Blues").copy()
-    cmap.set_bad("#3A3A3A")
-    norm = LogNorm(0.01, 60)
-    for i, n in enumerate((20, 40)):
+    norm = LogNorm(1, max(r["ve_cost"] for r in rows)) if tw else LogNorm(0.01, 60)
+    for i, n in enumerate(sorted({r["n"] for r in rows})):
         for j, lay in enumerate(("neighbours", "mixed")):
             ax = axes[i, j]
-            M = np.array([[np.nan if cell[lay, n, f, w] is None else cell[lay, n, f, w] for w in ws] for f in fs], float)
-            im = ax.imshow(np.ma.masked_invalid(M), cmap=cmap, norm=norm, aspect="auto")
-            for a in range(3):
-                for b in range(4):
-                    v = M[a, b]
-                    t = "breaks" if np.isnan(v) else (f"{v:.0f} s" if v >= 9.5 else f"{v:.1f} s" if v >= 0.95 else f"{v:.2f} s")
-                    ax.text(b, a, t, ha="center", va="center", fontsize=8, color="white" if np.isnan(v) or v > 2 else "black")
-            ax.set_xticks(range(4), ws if i else [])
-            ax.set_yticks(range(3), [lab[f] for f in fs] if j == 0 else [])
+            sec = np.array([[np.nan if cell[lay, n, f, w]["exact_seconds"] is None else cell[lay, n, f, w]["exact_seconds"] for w in ws] for f in fs])
+            shade = np.array([[cell[lay, n, f, w]["ve_cost"] for w in ws] for f in fs]) if tw else np.where(np.isnan(sec), 60, sec)
+            im = ax.imshow(shade, cmap=cmap, norm=norm, aspect="auto")
+            for a in range(len(fs)):
+                for b in range(len(ws)):
+                    v = sec[a, b]
+                    t = "breaks" if np.isnan(v) else (f"{v:.0f} s" if v >= 9.5 else f"{v:.1f} s" if v >= 0.95 else f"{v:.2f} s" if v >= 0.005
+                                                      else "<0.01 s")
+                    if tw:
+                        c = cell[lay, n, fs[a], ws[b]]
+                        t += ("" if np.isnan(v) else " " + {"listing": "L", "merging": "M"}.get(c.get("solver"), "")) + f"\ntw {c['treewidth']}"
+                    dark = norm(shade[a, b]) > 0.55
+                    ax.text(b, a, t, ha="center", va="center", fontsize=7, color="white" if dark else "black",
+                            fontweight="bold" if np.isnan(v) else "normal", linespacing=1.0)
+            ax.set_xticks(range(len(ws)), ws if i else [])
+            ax.set_yticks(range(len(fs)), [lab[f] for f in fs] if j == 0 else [])
             plain(ax)
             ax.set_title(f"({'abcd'[2 * i + j]}) {n} countries, " + ("neighbours hit", "irregular groups hit")[j])
-            if not np.isnan(M).any():
-                continue
-            # border: cells that break
-            for a in range(3):
-                for b in range(4):
-                    if np.isnan(M[a, b]):
+            # border: around the cells that break
+            for a in range(len(fs)):
+                for b in range(len(ws)):
+                    if np.isnan(sec[a, b]):
                         for (da, db, xs, ys) in ((0, -1, (b - .5, b - .5), (a - .5, a + .5)), (0, 1, (b + .5, b + .5), (a - .5, a + .5)),
                                                  (-1, 0, (b - .5, b + .5), (a - .5, a - .5)), (1, 0, (b - .5, b + .5), (a + .5, a + .5))):
                             p, q = a + da, b + db
-                            if 0 <= p < 3 and 0 <= q < 4 and not np.isnan(M[p, q]):
+                            if 0 <= p < len(fs) and 0 <= q < len(ws) and not np.isnan(sec[p, q]):
                                 ax.plot(xs, ys, color=RB, lw=2, solid_capstyle="projecting")
-    fig.supxlabel("Countries hit by each shock", fontsize=9, x=0.48, y=0.005)
+    fig.supxlabel("Countries hit by each shock, $w$", fontsize=9, x=0.48, y=0.005)
     fig.supylabel("Yearly chance of a payment", fontsize=9, x=0.01)
     cax = fig.add_axes([0.915, 0.2, 0.014, 0.6])
     cb = fig.colorbar(im, cax=cax)
-    cb.set_ticks([0.01, 0.1, 1, 10, 60], labels=["0.01", "0.1", "1", "10", "60"])
     cb.ax.minorticks_off()
     cb.outline.set_visible(False)
-    cb.set_label("Exact solver time (s)", fontsize=8)
+    if tw:
+        top = int(np.log10(norm.vmax))
+        cb.ax.yaxis.set_major_locator(FixedLocator(10.0 ** np.arange(0, top + 1, 5 if top > 12 else 2)))
+        cb.ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: rf"$10^{{{int(round(np.log10(v)))}}}$"))
+        cb.set_label("Standard exact method, $5^{\\mathrm{treewidth}}$", fontsize=8)
+    else:
+        cb.set_ticks([0.01, 0.1, 1, 10, 60], labels=["0.01", "0.1", "1", "10", "60"])
+        cb.set_label("Exact solver time (s)", fontsize=8)
     return fig
 
 
 # ----------------------------------------------------- Figure 6: split by shocks
+def shown_S(h: dict) -> np.ndarray:
+    """Shock counts shown in figures 6 and 13 (A5): listed exactly, or kept by common.kept
+    (P(S) a_S >= 1e-4 P(event)), the same rule the code uses."""
+    W, a, L = np.array(h["W"]), np.array(h["a"]) / h.get("scale", 1.0), np.array(h["listed"], bool)
+    return L | kept(W, a, L)
+
+
 def fig_split(D: dict) -> plt.Figure:
-    """Fig 6: split by number of shared shocks; longest circuit."""
+    """Fig 6: split by number of shared shocks (T = 50%); longest circuit."""
     h = D["hard"]["0.5|loss > T"]
     S, W, a = np.array(h["S"]), np.array(h["W"]), np.array(h["a"])
+    ok = shown_S(h)
     fig = plt.figure(figsize=(WIDTH, 2.45))
     gs = fig.add_gridspec(1, 3, width_ratios=[1.1, 0.8, 1.0], wspace=0.75)
     ax = fig.add_subplot(gs[0])
-    ok = S <= 11
     ax.plot(S[ok], W[ok], "-s", color=MID, ms=3.5, lw=1.2)
     ax.plot(S[ok], a[ok], "-o", color=SPLIT, ms=4, lw=2)
     ax.axhline(h["p"], color=DARK, lw=0.8, ls=":")
     ax.set_yscale("log")
-    low = min(W[ok & (W > 0)].min(), a[ok & (a > 0)].min())
-    ax.set(xlim=(-0.4, 11.4), ylim=(10 ** np.floor(np.log10(low) - 0.3), 20), xlabel="Shared shocks $S$", ylabel="Probability",
-           xticks=[0, 3, 6, 9])
+    low = min(W[ok & (W > 0)].min(), a[ok & (a > 0)].min(), h["p"])
+    s0, s1 = S[ok].min(), S[ok].max()
+    ax.set(xlim=(s0 - 0.4, s1 + 0.4), ylim=(10 ** np.floor(np.log10(low) - 0.3), 20), xlabel="Shared shocks $S$", ylabel="Probability",
+           xticks=np.arange(s0, s1 + 1, 3))
     pow10(ax.yaxis, 4)
-    ax.text(7.6, 2e-3, "$P(S)$:\nformula", color="#555555", fontsize=8, ha="left", va="center")
-    ax.text(3.9, 2e-11, "$P(L>T\\,|\\,S)$:\nquantum", color=SPLIT, fontsize=8, ha="left", va="center")
-    ax.text(4.0, h["p"] / 2, "$P(L>T)$", fontsize=8, ha="left", va="top")  # under the line, between the curves
+    ax.legend(handles=[Line2D([], [], color=MID, marker="s", ms=3, lw=1.2, label="$P(S)$: formula"),
+                       Line2D([], [], color=SPLIT, marker="o", ms=3, lw=2, label="$a_S$: quantum"),
+                       Line2D([], [], color=DARK, lw=0.8, ls=":", label="$P(L>T)=$" + fmt_p(h["p"]))],
+              loc="lower right", fontsize=6.5, handlelength=1.4, borderaxespad=0.2, labelspacing=0.3, handletextpad=0.4)
     ax.set_title("(a) Probability of each case")
 
     ax = fig.add_subplot(gs[1])
     sh = 100 * W * a / (W @ a)
-    k = (S >= 3) & (S <= 10)
+    k = ok & ~np.array(h["listed"], bool)
     ax.bar(S[k], sh[k], color=SPLIT, width=0.7)
-    ax.set(xlabel="Shared shocks $S$", ylabel="Share of $P(L>T)$ (%)", xticks=[3, 5, 7, 9], ylim=(0, 48))
+    if (ok & ~k).any():
+        ax.bar(S[ok & ~k], sh[ok & ~k], color=LIGHT, width=0.7)
+    ax.set(xlabel="Shared shocks $S$", ylabel="Share of $P(L>T)$ (%)", xticks=np.arange(s0, s1 + 1, 3), xlim=(s0 - 0.6, s1 + 0.6),
+           ylim=(0, 1.15 * sh[ok].max()))
     ax.set_title("(b) Contribution")
 
     ax = fig.add_subplot(gs[2])
-    rows = [r for r in D["strat_iqae"] if abs(r["rel"] - 0.01) < 1e-9]
+    rows = sorted([r for r in D["strat_iqae"] if abs(r["rel"] - 0.01) < 1e-9], key=lambda r: -r["p"])  # rarest at the bottom
     y = np.arange(len(rows))[::-1]
     m, sp = [r["iqae_kmax"] for r in rows], [r["strat_kmax"] for r in rows]
     ax.hlines(y, sp, m, color=LIGHT, lw=1.2)
     ax.plot(m, y, "o", color=MONO, ms=5.5)
     ax.plot(sp, y, "o", color=SPLIT, ms=5.5)
     ax.set_xscale("log")
-    ax.set(xlim=(60, 1.5e6), ylim=(-0.6, 2.4), xlabel="Grover steps")
-    ax.set_yticks(y, [f"1 in {fmt(1 / r['p'])}" for r in rows])
+    ax.set(xlim=(min(sp) / 4, max(m) * 15), ylim=(-0.6, len(rows) - 0.6), xlabel="Grover steps")
+    ax.set_yticks(y, [fmt_p(r["p"]) for r in rows])
+    ax.set_ylabel("$P(L>T)$", labelpad=1)
     pow10(ax.xaxis, 1)
-    ax.xaxis.set_major_locator(FixedLocator([1e2, 1e3, 1e4, 1e5, 1e6]))
-    ax.text(sp[-1] / 1.6, y[-1], "split", color=SPLIT, fontsize=8, ha="right", va="center")
-    ax.text(m[-1] * 1.6, y[-1], "one circuit", color="#3F86C6", fontsize=8, ha="left", va="center")
-    ax.set_title("(c) Longest circuit")
+    ax.text(sp[-1], y[-1] + 0.25, "split", color=SPLIT, fontsize=8, ha="center", va="bottom")
+    ax.text(m[-1], y[-1] + 0.25, "one circuit", color="#3F86C6", fontsize=8, ha="center", va="bottom")
+    ax.set_title("(c) Longest circuit, 1% error")
     return fig
 
 
@@ -417,6 +511,30 @@ def by_kind(rows: list[dict], level: int = 1) -> list[dict]:
     return [pick[k][min(level, len(pick[k]) - 1)] for k in order]
 
 
+def single(rows: list[dict], T: float = 0.5, level: int = 1) -> list[dict]:
+    """The five questions for a single-level figure (A1): loss > T and stop-loss at T = 50% of
+    the total limit, the others at `level`. A portfolio with one threshold has only T = 50%."""
+    out = by_kind(rows, level)
+    for i, r in enumerate(out):
+        at = [x for x in rows if x["kind"] == r["kind"] and np.isclose((x.get("strata") or {}).get("T") or -1, T)]
+        if at:
+            out[i] = at[0]
+    return out
+
+
+def levels(rows: list[dict], kind: str) -> list[dict]:
+    """The three rarity levels of one question at 40 countries (rows added for the
+    single-level figures come after them)."""
+    return [r for r in rows if r["kind"] == kind][:3]
+
+
+def prob_of(r: dict, rows: list[dict]) -> float:
+    """P(event). Stop-loss: P of passing its own threshold."""
+    if r["kind"] != "stop":
+        return r["value"]
+    return next(t["value"] for t in rows if t["kind"] == "tail" and t["x"] == r["x"] and t.get("seed") == r.get("seed"))
+
+
 FLOOR_Y = 1e-4  # lowest relative error shown in figures 8 and 9 (0.01%)
 
 
@@ -451,7 +569,7 @@ def error_panel(ax, r: dict, xlim: tuple[float, float]) -> None:
     ax.set(xlim=xlim, ylim=(100 * FLOOR_Y, 100))
     percent(ax.yaxis, [0.01, 0.1, 1, 10, 100])
     if hidden:
-        ax.text(0.97, 0.95, ", ".join(hidden) + ":\nbelow 0.01% at\nevery budget", transform=ax.transAxes, fontsize=6.5,
+        ax.text(0.97, 0.95, ", ".join(hidden) + ":\nbelow 0.01% at every budget", transform=ax.transAxes, fontsize=6.5,
                 ha="right", va="top", color=DARK, linespacing=1.0)
 
 
@@ -461,14 +579,15 @@ def fig_queries_all(D: dict) -> plt.Figure:
     fig, axes = plt.subplots(3, 5, figsize=(WIDTH, 4.5), sharex=True, sharey=True,
                              gridspec_kw=dict(wspace=0.07, hspace=0.1, left=0.1, right=0.965, top=0.95, bottom=0.1))
     for i, key in enumerate(("adb", "five", "forty")):
-        for j, r in enumerate(by_kind(C[key])):
+        for j, r in enumerate(single(C[key])):
             ax = axes[i, j]
             error_panel(ax, r, (3e2, 1e11))
             ax.xaxis.set_major_locator(FixedLocator([1e3, 1e6, 1e9]))
             ax.xaxis.set_minor_locator(NullLocator())
             if i == 0:
                 ax.set_title(f"({'abcde'[j]}) {QUESTIONS[j]}")
-        axes[i, 4].text(1.05, 0.5, ("2 countries, ADB", "5 countries", "40 countries")[i], transform=axes[i, 4].transAxes, rotation=270, va="center", fontsize=9)
+        row = ("2 countries, ADB", "5 countries", "40 countries")[i]
+        axes[i, 4].text(1.05, 0.5, row, transform=axes[i, 4].transAxes, rotation=270, va="center", fontsize=9)
     fig.supxlabel("Queries", fontsize=9, y=0.02)
     fig.supylabel("Relative error", fontsize=9, x=0.02)
     method_legend(fig, ALL_METHODS, loc="upper center", bbox_to_anchor=(0.53, 0.01), ncol=4, columnspacing=1.4)
@@ -476,18 +595,27 @@ def fig_queries_all(D: dict) -> plt.Figure:
 
 
 def fig_queries_hard(D: dict) -> plt.Figure:
-    """Fig 9: the same for 40 countries at three rarities."""
+    """Fig 9: the same for 40 countries at three rarities; P(event) in each panel, and a note
+    where RB-MC (at its pilot) and quantum (at its first budget) both sit at their fixed minimum."""
+    from analysis.figure_data import winners
+
     rows = D["cases"]["forty"]
     fig, axes = plt.subplots(4, 3, figsize=(WIDTH, 5.6), sharex=True, sharey=True,
                              gridspec_kw=dict(wspace=0.09, hspace=0.34, left=0.1, right=0.98, top=0.96, bottom=0.08))
-    for i, (kind, name) in enumerate((("pay", "pay"), ("tail", "Loss > {:.0%}"), ("stop", "Stop-loss {:.0%}"), ("full", "exhausted"))):
-        for j, r in enumerate([r for r in rows if r["kind"] == kind]):
+    for i, (kind, name) in enumerate((("pay", "of 40 pay"), ("tail", "Loss > {:.0%}"), ("stop", "Stop-loss {:.0%}"), ("full", "exhausted"))):
+        for j, r in enumerate(levels(rows, kind)):
             ax = axes[i, j]
             error_panel(ax, r, (3e2, 1e12))
             ax.xaxis.set_major_locator(FixedLocator([1e3, 1e6, 1e9, 1e12]))
             ax.xaxis.set_minor_locator(NullLocator())
-            lab = f"{r['x']} or more {name}" if kind in ("pay", "full") else name.format(r["x"] / 160)
+            lab = f"{r['x']}+ {name}" if kind in ("pay", "full") else name.format(r["x"] / 160)
             ax.set_title(f"({'abcdefghijkl'[3 * i + j]}) {lab}")
+            ax.set_title("$P=$" + fmt_p(prob_of(r, rows)), loc="right", fontsize=7.5)
+            codes = winners(r, np.array([1e-2, 1e-3]))[0]
+            if "floor" in codes:
+                at = " and ".join(e for e, c in zip(("1%", "0.1%"), codes) if c == "floor")
+                ax.text(0.97, 0.53, f"tie at {at}\n(both at fixed minimum)",
+                        transform=ax.transAxes, fontsize=6.5, ha="right", va="bottom", color=DARK, linespacing=1.0)
     fig.supxlabel("Queries", fontsize=9, y=0.015)
     fig.supylabel("Relative error", fontsize=9, x=0.01)
     method_legend(fig, ALL_METHODS, loc="upper center", bbox_to_anchor=(0.54, 0.005), ncol=4, columnspacing=1.4)
@@ -495,13 +623,6 @@ def fig_queries_hard(D: dict) -> plt.Figure:
 
 
 # ------------------------------------------------------------ Figure 10: runtime
-def rarity_of(r: dict, rows: list[dict]) -> float:
-    """1 / probability of the event. Stop-loss: of passing its own threshold."""
-    if r["kind"] != "stop":
-        return 1 / r["value"]
-    return next(1 / t["value"] for t in rows if t["kind"] == "tail" and t["x"] == r["x"] and t.get("seed") == r.get("seed"))
-
-
 KINDS = (("pay", "Joint payment"), ("tail", "Loss > T"), ("stop", "Stop-loss"), ("full", "Joint exhaustion"))
 
 
@@ -513,47 +634,32 @@ def four_panels(height: float, sharex: bool = True) -> tuple[plt.Figure, np.ndar
         ax.set_xscale("log")
         ax.set_yscale("log")
         ax.set_title(f"({'abcd'[i]}) {KINDS[i][1]}")
-    fig.supxlabel("How rare the loss is: one in …", fontsize=9, y=0.02)
+    fig.supxlabel("P(event), rarer to the right (stop-loss: P(L > its threshold))", fontsize=9, y=0.02)
     return fig, axes
 
 
-def rare_axis(ax, lo: float, hi: float) -> None:
-    """Rarity axis from lo to hi, labelled 100, 1k, ... (or 20, 50, 100 inside one decade)."""
-    ax.set_xlim(lo, hi)
-    if hi / lo < 30:
-        t = [v * 10.0**d for d in range(0, 9) for v in (1, 2, 5) if lo <= v * 10.0**d <= hi]
-    else:
-        t = [10.0**d for d in range(0, 10) if lo <= 10.0**d <= hi]
-    ax.xaxis.set_major_locator(FixedLocator(t))
-    ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: fmt(v)))
-    ax.xaxis.set_minor_locator(NullLocator())
-
-
-def rarity_range(x) -> tuple[float, float]:
-    """x limits around the data: min / 2 to max x 2."""
-    return min(x) / 2, max(x) * 2
-
-
 def fig_runtime(D: dict) -> plt.Figure:
-    """Fig 10: time to 5% error against rarity."""
+    """Fig 10: time to 5% error against P(event)."""
     rows = D["cases"]["forty"]
-    fig, axes = four_panels(4.0)
+    fig, axes = four_panels(4.0, sharex=False)
     ser = [("Monte Carlo", "mc", MID, "-", 1.5), ("IQAE, one circuit", "one", MONO, "-", 1.8), ("IQAE, split by shocks", "split", SPLIT, "-", 2.2),
            ("IQAE split, 100 times faster hardware", "split100", SPLIT, "--", 1.6), ("Rao–Blackwell MC", "rb", RB, "-", 1.8),
            ("Rao–Blackwell + IQAE", "rb_iqae", RBQ, "-", 2.2)]
     ser = [s for s in ser if s[1] in rows[0]["seconds"]]  # older runs have no rb_iqae
-    lo, hi = rarity_range([rarity_of(r, rows) for r in rows if r["kind"] in dict(KINDS)])
+    use = {k: sorted(levels(rows, k), key=lambda r: -prob_of(r, rows)) for k, _ in KINDS}
+    every = [r["seconds"][k] for rs in use.values() for r in rs for _, k, *_ in ser]
+    lo, hi = min(every) / 3, max(every) * 3
     for ax, (kind, _) in zip(axes.flat, KINDS):
-        rs = [r for r in rows if r["kind"] == kind]
-        x = [rarity_of(r, rows) for r in rs]
+        rs = use[kind]
+        x = [prob_of(r, rows) for r in rs]
         for nm, k, col, ls, lw in ser:
             ax.plot(x, [r["seconds"][k] for r in rs], ls=ls, marker="o", ms=3.5, color=col, lw=lw)
-        ax.set(ylim=(0.003, 1e7))
-        t = {0.01: "0.01 s", 1: "1 s", 60: "1 min", 3600: "1 hour", 86400: "1 day", 2.63e6: "1 month"}
-        ax.yaxis.set_major_locator(FixedLocator(list(t)))
+        ax.set_ylim(lo, hi)
+        t = {1e-3: "1 ms", 0.01: "0.01 s", 1: "1 s", 60: "1 min", 3600: "1 hour", 86400: "1 day", 2.63e6: "1 month", 3.16e7: "1 year"}
+        ax.yaxis.set_major_locator(FixedLocator([v for v in t if lo <= v <= hi]))
         ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: t.get(v, "")))
         ax.yaxis.set_minor_locator(NullLocator())
-        rare_axis(ax, lo, hi)
+        prob_axis(ax, x)
     fig.supylabel("Time to 5% error", fontsize=9, x=0.005)
     fig.legend(handles=[Line2D([], [], color=c, ls=ls, lw=lw, marker="o", ms=3.5, label=nm) for nm, _, c, ls, lw in ser],
                loc="upper center", bbox_to_anchor=(0.53, 0.01), ncol=3, columnspacing=1.4)
@@ -561,7 +667,7 @@ def fig_runtime(D: dict) -> plt.Figure:
 
 
 # ------------------------------------------------- Figure 11: which method where
-EXACT_BG, RB_BG, Q_BG = "#E9ECEF", "#FBE4D3", "#D7E4F4"
+EXACT_BG, RB_BG, Q_BG, RBQ_BG = "#E9ECEF", "#FBE4D3", "#D7E4F4", "#D3EFE6"
 
 
 GROUP = {"RB": "RB", "Q": "quantum", "RQ": "quantum", "tie": "tie", "floor": "tie"}  # panel (b) colours
@@ -591,27 +697,41 @@ def fig_regime(D: dict) -> plt.Figure:
     ax.set(xlim=(0, 62), ylim=(0.9, 40))
     chance = lambda f: 100 * (1 - np.exp(-R["rate"] * np.asarray(f, float)))
 
-    def best(w):  # exact is possible if either solver finishes: story merging or listing
-        n, fm = np.array(R[f"border{w}"]).T
-        fl = np.array(R.get(f"list{w}", R[f"border{w}"]))[:, 1]
+    def best(w):  # exact is possible if either solver finishes (60 s): story merging or listing
+        n, fm = np.array(R[f"border{w}"], float).T
+        fl = np.array(R.get(f"list{w}", R[f"border{w}"]), float)[:, 1]
         return n, np.maximum(fm, fl)
 
+    F_TOP = 30.0  # highest frequency the border search tries: exact finished at every f tried
     n5, f5 = best(5)
     n3, f3 = best(3)
+    seen = [chance(f) for f in (f5, f3) for f in f if f < F_TOP]
+    top = 1.5 * max(40, max(seen))  # y limit from the data (A3); capped points run off the top
+    ax.set_ylim(0.9, top)
     ax.set_facecolor(EXACT_BG)
-    ax.fill_between(n5, chance(f5), 40, color="#FFFFFF", zorder=0.5)
-    ax.fill_between([60, 62], chance(f5)[-1], 40, color="#FFFFFF", zorder=0.5)
-    ax.plot(n5, chance(f5), color="black", lw=2)
-    ax.plot(n3, chance(f3), color="black", lw=1.2, ls=(0, (4, 2)))
-    ax.text(n5[-1], chance(f5)[-1] / 1.25, "groups of 5", fontsize=8, ha="right", va="top")
-    ax.text(n3[-1], chance(f3)[-1] * 1.5, "groups of 3", fontsize=8, ha="right", va="bottom")
+    ax.fill_between(n5, np.minimum(chance(f5), top), top, color="#FFFFFF", zorder=0.5)
+    ax.fill_between([60, 62], chance(f5)[-1], top, color="#FFFFFF", zorder=0.5)
+    for n, f, ls, lw, mk in ((n5, f5, "-", 2, "o"), (n3, f3, "--", 1.2, "s")):
+        ax.plot(n, chance(f), color="black", lw=lw, ls=ls)
+        ax.plot(n[f < F_TOP], chance(f[f < F_TOP]), mk, color="black", ms=3 if mk == "o" else 2.6, ls="")
+    for w, ls in ((5, "-"), (3, "--")):  # predicted from the case count
+        if f"formula{w}" in R:
+            n, f = np.array(R[f"formula{w}"], float).T
+            ax.plot(n, chance(f), color=RB, lw=1.0, ls=ls, zorder=4)
+    hi5 = chance(f5)[-1] >= chance(f3)[-1]
+    ax.text(n5[-1] - 0.5, chance(f5)[-1] * (1.15 if hi5 else 1 / 1.15), "groups of 5", fontsize=7.5, ha="right", va="bottom" if hi5 else "top")
+    ax.text(n3[-1] - 0.5, chance(f3)[-1] * (1 / 1.15 if hi5 else 1.15), "groups of 3", fontsize=7.5, ha="right", va="top" if hi5 else "bottom")
+    if "formula5" in R:
+        ax.legend(handles=[Line2D([], [], color="black", marker="o", ms=3, lw=1.5, label="measured, better solver"),
+                           Line2D([], [], color=RB, lw=1.0, label=r"listing formula: cases $\leq 2\cdot10^9$")],
+                  loc="upper right", bbox_to_anchor=(1.0, 0.86), fontsize=6.5, handlelength=1.8, borderaxespad=0.3)
     for x, y, t, dx, dy, ha in ((2, chance(1), "ADB bonds", 0.2, -0.5, "left"), (5, R["ca"], "Central Asia", 2, 0.2, "left"), (40, chance(1), "40 countries", -1.5, -0.3, "right")):
         ax.plot(x, y, "o", ms=6, color=SPLIT, mec="white", mew=0.8, zorder=5)
         ax.text(x + dx, y + dy, t, fontsize=8, ha=ha, va="top" if dy < 0 else "bottom")
-    ax.text(1.5, 17, "Exact solver", fontsize=9, ha="left", fontweight="bold", color="#333333")
-    ax.text(1.5, 13.5, "better of merging\nand listing", fontsize=7, ha="left", va="top", color="#333333", linespacing=1.1)
-    ax.text(60.5, 31, "Exact breaks: use (b)", fontsize=9, ha="right", va="center", fontweight="bold", color="#333333")
-    percent(ax.yaxis, [1, 2, 4, 10, 30])
+    ax.text(1.5, top / 5, "Exact solver", fontsize=9, ha="left", fontweight="bold", color="#333333")
+    ax.text(1.5, top / 6.2, "better of merging\nand listing", fontsize=7, ha="left", va="top", color="#333333", linespacing=1.1)
+    ax.text(60.5, top / 1.3, "Exact breaks: use (b)", fontsize=9, ha="right", va="center", fontweight="bold", color="#333333")
+    percent(ax.yaxis, [t for t in (1, 2, 4, 10, 30, 60) if t < top])
     ax.set(xlabel="Countries in the portfolio", ylabel="Yearly chance that a contract pays")
     ax.set_title("(a) Is exact possible? (60 s, rain on)")
 
@@ -657,7 +777,7 @@ def fig_regime(D: dict) -> plt.Figure:
     ax = fig.add_axes([0.175, 0.03, 0.82, 0.38])
     ax.set(xlim=(0, 15.6), ylim=(5, 0))
     ax.axis("off")
-    rows = ["ADB, 2 countries", "Central Asia, 5"] + [f"40†, about 1 in {fmt(x)}" for x in R["rarity"]]
+    rows = ["ADB, 2 countries", "Central Asia, 5"] + ["40†, P(L>T) = " + fmt_p(x) for x in R["prob"]]
     heads = ("Expected\nloss", "Joint\npayment", "Loss\n> T", "Stop-\nloss", "Joint\nexhaust.")
 
     def cell(x, i, w, t, code):
@@ -674,7 +794,7 @@ def fig_regime(D: dict) -> plt.Figure:
         for j in range(5):
             if i < 2 or j == 0:  # the expected loss is a sum of averages, exact for any size
                 cell(j, i, 1, "exact", "exact")
-                cell(10.6 + j, i, 1, "–", "exact")
+                cell(10.6 + j, i, 1, "exact", "exact")
             else:
                 for h, c in enumerate(R["best"][i - 2][j]):
                     cell(j + h / 2, i, 0.5, {"tie": "=", "floor": "="}.get(c, c), "eq" if c in ("tie", "floor") else c)
@@ -684,16 +804,17 @@ def fig_regime(D: dict) -> plt.Figure:
             v = R["gain"][i][j]
             code = "Q" if v >= TIE else "eq"
             cell(5.3 + j, i, 1, f"{fmt(v)}×" if v >= TIE else "tie" if v > 1 / TIE else f"{v:.2g}×", code)
-    for x0, title in ((0, "Best method\n(left 1%, right 0.1%)"), (5.3, "Quantum gain over\nthe brief's samplers, 1%"),
-                      (10.6, "Quantum gain over RB-MC, ×\n(left 1%, right 0.1%)")):
+    for x0, title in ((0, "Best method\n(left 1%, right 0.1%)"), (5.3, "Quantum* gain over the\nbrief's best sampler, 1%"),
+                      (10.6, "Quantum* gain over the best\nclassical method, × (1% | 0.1%)")):
         ax.add_patch(Rectangle((x0, 0), 5, 5, fc="none", ec="black", lw=1, clip_on=False))
         ax.plot([x0, x0 + 5], [2, 2], color="black", lw=2)
         for j, t in enumerate(heads):
             ax.text(x0 + j + 0.5, -0.12, t, fontsize=7.5, ha="center", va="bottom", linespacing=1.0)
         ax.text(x0 + 2.5, -1.2, title, fontsize=8, ha="center", va="bottom", linespacing=1.1)
     ax.text(0, 5.2, "RB: Rao–Blackwell MC   Q: IQAE split   RQ: Rao–Blackwell + IQAE   =: within 1.3×, or both methods at their "
-            "fixed minimum cost   *quantum: the better of IQAE split and RB+IQAE\n†40 countries, one group layout: if exact is "
-            "not used. Exact finishes here (see (a)), but to 1e-5 in probability, not to 1% of a rare value.",
+            "fixed minimum cost   *quantum: the better of IQAE split and RB+IQAE\nBest classical: exact for ADB and Central Asia "
+            "(instant), RB-MC for 40 countries.   †40 countries, one group layout (seed 0), as in (b): if exact is not used.\n"
+            "Exact finishes here (see (a)), but to 1e-5 in probability, not to 1% of a rare value.",
             fontsize=6.5, ha="left", va="top", color=DARK, linespacing=1.3)
     fig.text(0.008, 0.49, "(c) Use cases", fontsize=9, va="bottom")
     return fig
@@ -707,12 +828,11 @@ def queries_at(r: dict, rel: float, key: str = "split") -> float:
 
 
 def fig_scaling(D: dict) -> plt.Figure:
-    """Fig 12: queries for 1% error against rarity, over layouts."""
+    """Fig 12: queries for 1% error against P(event), median of five layouts (band: middle three)."""
     rob, rows = D["robust7"], D["cases"]["forty"]
-    xs = {k: [rarity_of(r, rob) for r in rob if r["kind"] == k] + [rarity_of(r, rows) for r in rows if r["kind"] == k] for k, _ in KINDS}
+    xs = {k: [prob_of(r, rob) for r in rob if r["kind"] == k] + [prob_of(r, rows) for r in levels(rows, k)] for k, _ in KINDS}
     own = max(xs["pay"]) / min(xs["pay"]) < 10  # joint payment inside one decade: its own x axis
     fig, axes = four_panels(4.3, sharex=not own)
-    lo, hi = rarity_range([v for k, v in xs.items() for v in v if not own or k != "pay"])
     mk = {"Monte Carlo": "s", "importance": "v", "stratified": "^", "IQAE, split by shocks": "o", "Rao–Blackwell MC": "D", "IQAE, one circuit": "P",
           "Rao–Blackwell + IQAE": "*"}
     curves = {"Monte Carlo": lambda r: r["base"]["Monte Carlo"] / 1e-4, "importance": lambda r: r["base"]["importance"] / 1e-4,
@@ -720,23 +840,29 @@ def fig_scaling(D: dict) -> plt.Figure:
               "Rao–Blackwell MC": lambda r: (r["sd"] / 0.01) ** 2 + r["pilot"]}
     if "rb_iqae" in rob[0]:
         curves["Rao–Blackwell + IQAE"] = lambda r: queries_at(r, 0.01, "rb_iqae")
+    ys = []
     for ax, (kind, _) in zip(axes.flat, KINDS):
         seeds = sorted({r["seed"] for r in rob})
         G = [sorted([r for r in rob if r["seed"] == s and r["kind"] == kind], key=lambda r: r["x"]) for s in seeds]
-        x = np.median([[rarity_of(r, rob) for r in g] for g in G], 0)
+        x = np.median([[prob_of(r, rob) for r in g] for g in G], 0)
         for nm, f in curves.items():
             c, ls, lw = METHOD[nm]
             Y = np.array([[f(r) for r in g] for g in G])
             Y = np.sort(Y, axis=0)
             ax.fill_between(x, Y[1], Y[-2], color=c, alpha=0.25, lw=0)  # middle three layouts
             ax.plot(x, np.median(Y, 0), color=c, ls=ls, lw=lw, marker=mk[nm], ms=6 if mk[nm] == "*" else 3.8, mfc="white" if mk[nm] in "sv^" else c, mew=1)
-        rs = [r for r in rows if r["kind"] == kind]
+            ys += [Y[1], Y[-2]]
+        rs = levels(rows, kind)
         c, ls, lw = METHOD["IQAE, one circuit"]
-        ax.plot([rarity_of(r, rows) for r in rs], [r["queries"]["0.01"]["IQAE one"] for r in rs], color=c, ls=ls, lw=lw, marker="P", ms=4.5)
-        ax.set(ylim=(1e2, 1e14))
-        ax.yaxis.set_major_locator(FixedLocator([1e2, 1e4, 1e6, 1e8, 1e10, 1e12, 1e14]))
+        one = [r["queries"]["0.01"]["IQAE one"] for r in rs]
+        ax.plot([prob_of(r, rows) for r in rs], one, color=c, ls=ls, lw=lw, marker="P", ms=4.5)
+        ys.append(one)
+        prob_axis(ax, xs[kind] if own and kind == "pay" else [v for k, v in xs.items() for v in v if not own or k != "pay"])
+    lo, hi = data_ylim(axes[0, 0], np.concatenate([np.ravel(y) for y in ys]))
+    for ax in axes.flat:
+        ax.set_ylim(lo, hi)
+        ax.yaxis.set_major_locator(FixedLocator([10.0**e for e in range(0, 20, 2) if lo <= 10.0**e <= hi]))
         ax.yaxis.set_minor_locator(NullLocator())
-        rare_axis(ax, *(rarity_range(xs["pay"]) if own and kind == "pay" else (lo, hi)))
     fig.supylabel("Queries for 1% error", fontsize=9, x=0.015)
     hs = []
     for nm in ("Monte Carlo", "importance", "stratified", "IQAE, one circuit", "IQAE, split by shocks", "Rao–Blackwell MC", "Rao–Blackwell + IQAE"):
@@ -748,66 +874,120 @@ def fig_scaling(D: dict) -> plt.Figure:
     return fig
 
 
-# ----------------------------------------------------------- Figure 13: the circuit
-def fig_loader(D: dict) -> plt.Figure:
-    """Fig 13: circuit A_S and how the shock cases combine."""
-    fig = plt.figure(figsize=(WIDTH, 3.35))
-    ax = fig.add_axes([0, 0, 0.69, 1])
-    ax.set(xlim=(0, 69.5), ylim=(-0.5, 52))
+# ------------------------------------- Figures 13 and 16: how the quantum part runs
+def diagram(height: float, ylim: tuple[float, float]):
+    """A blank figure in the style of Fig 1, with box and arrow drawers."""
+    fig = plt.figure(figsize=(WIDTH, height))
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set(xlim=(0, 100), ylim=ylim)
     ax.axis("off")
-    W = {"p1": 43, "pS": 35, "c": 28, "x1": 21, "xn": 13.5, "t": 7, "f": 1.5}
-    lab = {"p1": "shock 1", "pS": "shock $S$", "c": "hit counter", "x1": "payout 1", "xn": "payout $n$", "t": "total loss", "f": "flag"}
+
+    def box(x, y, w, h, text="", face="white", edge=DARK, fs=8):
+        ax.add_patch(FancyBboxPatch((x, y), w, h, boxstyle="round,pad=0.2,rounding_size=1.2", fc=face, ec=edge, lw=1))
+        if text:
+            ax.text(x + w / 2, y + h / 2, text, ha="center", va="center", fontsize=fs, linespacing=1.25)
+
+    def arrow(x0, y0, x1, y1, text="", tx=0, ty=0):
+        ax.annotate("", (x1, y1), (x0, y0), arrowprops=dict(arrowstyle="-|>", lw=1, color=DARK, shrinkA=0, shrinkB=0))
+        if text:
+            ax.text((x0 + x1) / 2 + tx, (y0 + y1) / 2 + ty, text, fontsize=8, ha="center", va="center")
+
+    return fig, ax, box, arrow
+
+
+def fig_rb_loader(D: dict) -> plt.Figure:
+    """Fig 13: the RB+IQAE circuit for one number of shared shocks S, in plain blocks: where the
+    shocks land, hits per country, the hit pattern, a table look-up that sets the answer qubit;
+    IQAE repeats this Load and reads the answer qubit."""
+    fig, ax, box, arrow = diagram(3.3, (-15, 41))
+    q = dict(fc="#D6E3F3", ec=SPLIT)
+    W = {"shocks": 31, "hits": 24, "pattern": 17, "answer": 10}
+    lab = {"shocks": "where the\n$S$ shocks land", "hits": "hits per\ncountry", "pattern": "hit pattern", "answer": "answer qubit"}
     for k, y in W.items():
-        ax.plot([11.5, 69], [y, y], color=DARK, lw=0.8, zorder=1)
-        ax.text(11, y, lab[k] + "  $|0\\rangle$", fontsize=8, ha="right", va="center")
-    for a, b in (("p1", "pS"), ("x1", "xn")):
-        ax.text(7.5, (W[a] + W[b]) / 2, "⋮", fontsize=9, ha="center", va="center")
+        ax.plot([14, 84.5 if k == "answer" else 82], [y, y], color=DARK, lw=0.8, zorder=1)
+        ax.text(13, y, lab[k], fontsize=8, ha="right", va="center", linespacing=1.1)
 
-    def gate(x, keys, text, w=5.2, fc="white", h=4.4):
-        ys = [W[k] for k in keys]
-        ax.add_patch(Rectangle((x - w / 2, min(ys) - h / 2), w, max(ys) - min(ys) + h, fc=fc, ec=DARK, lw=0.9, zorder=3))
-        ax.text(x, np.mean(ys), text, fontsize=8, ha="center", va="center", zorder=4, linespacing=1.05)
+    def step(x, w, top, bot, text, **kw):
+        y0, y1 = W[bot] - 2.6, W[top] + 2.6
+        ax.add_patch(FancyBboxPatch((x, y0), w, y1 - y0, boxstyle="round,pad=0,rounding_size=0.8", lw=1, zorder=3, **(kw or q)))
+        ax.text(x + w / 2, (y0 + y1) / 2, text, fontsize=7.8, ha="center", va="center", zorder=4, linespacing=1.2)
 
-    def ctrl(x, frm, to, h=4.4):
-        """control dots on frm, line to the gate on to"""
-        ys = [W[k] for k in frm]
-        end = W[to] + (h / 2 if W[to] < min(ys) else -h / 2)
-        ax.plot([x, x], [max(ys) if W[to] < min(ys) else min(ys), end], color=DARK, lw=0.9, zorder=2)
-        for y in ys:
-            ax.add_patch(Circle((x, y), 0.55, fc=DARK, ec=DARK, zorder=5))
+    # Load: four steps inside a dashed frame
+    ax.add_patch(FancyBboxPatch((16, 6), 54.5, 31, boxstyle="round,pad=0,rounding_size=1.2", fc="none", ec=MID, lw=0.9, ls=(0, (3, 2)), zorder=2))
+    ax.text(17, 38.6, "Load: one random scenario with $S$ shocks", fontsize=8.5, va="center")
+    step(17.5, 11, "shocks", "shocks", "1. Shocks\nland")
+    step(31, 11, "shocks", "hits", "2. Count hits\nper country")
+    step(44.5, 11, "hits", "pattern", "3. Sort into\na pattern")
+    step(58, 11, "pattern", "answer", "4. Look up\nthe chance,\nset answer")
+    # what each step holds, for a small example
+    ex = [(23, "e.g. 3 shocks hit\ngroups A, B, A"), (36.5, "e.g. country 7:\n2 hits"),
+          (50, "e.g. 30 countries\n0 hits, 5 one hit,\n5 two hits"), (63.5, "answer = 1 with\nthat chance\n(e.g. 0.012)")]
+    for x, t in ex:
+        ax.text(x, 1.2, t, fontsize=7, ha="center", va="center", color="#555555", style="italic", linespacing=1.15)
+    # the table, worked out beforehand
+    box(18, -13.5, 50, 5.5, "Table, on a normal computer, once: the exact chance of the event\nfor every pattern (payouts averaged by formula)", face="#EFEFEF", edge=MID, fs=7.5)
+    ax.annotate("", (67.8, 7.3), (67.8, -8.2), arrowprops=dict(arrowstyle="-|>", lw=1, color=DARK, connectionstyle="arc3,rad=0.3", shrinkA=0, shrinkB=0))
+    # IQAE repeats Load and reads the answer qubit
+    step(74, 6, "shocks", "answer", "IQAE", fc="#E9DDF3", ec="#7A4FA0")
+    ax.add_patch(FancyBboxPatch((84.5, W["answer"] - 2.2), 5, 4.4, boxstyle="round,pad=0,rounding_size=0.6", fc="white", ec=DARK, lw=1, zorder=3))
+    ax.text(87, W["answer"], "read", fontsize=7.5, ha="center", va="center", zorder=4)
+    ax.text(74, 38.6, "IQAE: repeats Load (and undoes it) many times", fontsize=8.5, va="center")
+    ax.text(87, 1.2, "how often it\nreads 1 = the\naverage chance\nfor this $S$", fontsize=7.8, ha="center", va="center", linespacing=1.15)
+    return fig
 
-    for k in ("p1", "pS"):
-        gate(15.5, [k], "land", fc=Q_BG)
-    for i, (x0, tgt) in enumerate(((23.2, "x1"), (44.2, "xn"))):
-        gate(x0, ["c"], "count", fc="#F3F3F3")
-        ctrl(x0, ["p1", "pS"], "c")
-        gate(x0 + 5.8, [tgt], "pay", fc=RB_BG)
-        ctrl(x0 + 5.8, ["c"], tgt)
-        gate(x0 + 11.6, ["c"], "undo", fc="#F3F3F3")
-        ctrl(x0 + 11.6, ["p1", "pS"], "c")
-        ax.add_patch(Rectangle((x0 - 3.6, 10.2), 18.8, 35.8, fc="none", ec="#999999", lw=0.8, ls=(0, (3, 2)), zorder=2))
-        ax.text(x0 + 5.8, 46.6, ("country 1", "country $n$")[i], fontsize=8, ha="center", va="bottom", color="#555555")
-    ax.text(40.1, 46.6, "…", fontsize=9, ha="center", va="center", color="#555555")
-    gate(62.3, ["t"], "add", w=4.2, fc="#F3F3F3")
-    ctrl(62.3, ["x1", "xn"], "t")
-    gate(67, ["f"], "$>T$", w=3.8, fc=Q_BG, h=3)
-    ctrl(67, ["t"], "f", h=3)
-    ax.text(0.3, 50.3, "(a) Circuit $A_S$: exactly $S$ shared shocks", fontsize=9, va="center")
 
-    # (b) how the cases are put together
-    ax = fig.add_axes([0.715, 0, 0.285, 1])
-    ax.set(xlim=(0, 28.5), ylim=(0, 52))
-    ax.axis("off")
-    ax.text(0.3, 50.3, "(b) All numbers of shocks", fontsize=9, va="center")
-    rows = [(42, "$S=0,1,2$", "listed exactly", "#EFEFEF"), (33, "$S=3$", "IQAE on $A_3$", Q_BG), (24, "$S=4$", "IQAE on $A_4$", Q_BG), (11, "$S=13$", "IQAE on $A_{13}$", Q_BG)]
-    for y, t, m, c in rows:
-        ax.text(7.2, y, t, fontsize=8, ha="right", va="center")
-        ax.add_patch(Rectangle((8, y - 2.6), 13, 5.2, fc=c, ec=DARK, lw=0.9))
-        ax.text(14.5, y, m, fontsize=8, ha="center", va="center")
-        ax.plot([21, 24], [y, y], color=DARK, lw=0.9)
-    ax.text(14.5, 17.5, "⋮", fontsize=9, ha="center", va="center")
-    ax.annotate("", (24, 5.6), (24, 42.15), arrowprops=dict(arrowstyle="-|>", lw=0.9, color=DARK, shrinkA=0, shrinkB=0))
-    ax.text(14.5, 3, "$P(L>T)=\\sum_S P(S)\\,a_S$", fontsize=9, ha="center", va="center")
+def fig_jobs(D: dict) -> plt.Figure:
+    """Fig 17: how the work is spread, the same for both quantum methods: a classical step,
+    one QPU per number of shared shocks S (Load then IQAE), a classical sum."""
+    fig, ax, box, arrow = diagram(3.2, (-2, 47))
+    box(14, 38, 72, 7.5, "How likely is each number of shocks $S$?\nFew shocks: worked out exactly.  Each other $S$: its own QPU")
+    for x0, name in ((3.0, "QPU 1"), (39.0, "QPU 2")):
+        box(x0, 12.5, 30, 20)
+        ax.text(x0 + 1, 31.0, name, fontsize=8, va="center")
+        for lab, y in (("shocks", 28.5), ("work", 23.0), ("answer", 17.0)):
+            ax.plot([x0 + 9, x0 + 29.5], [y, y], color=DARK, lw=0.7, zorder=1)
+            ax.text(x0 + 1, y, lab, fontsize=7.5, va="center")
+        for bx, bw, txt, rot in ((x0 + 9.5, 13, "Load:\nset up one\nrandom scenario", 0), (x0 + 23.6, 5.2, "IQAE", 90)):
+            ax.add_patch(FancyBboxPatch((bx, 15.2), bw, 15.1, boxstyle="round,pad=0,rounding_size=0.8", fc="white", ec=DARK, lw=1, zorder=3))
+            ax.text(bx + bw / 2, 22.75, txt, fontsize=7.2, ha="center", va="center", zorder=4, linespacing=1.2, rotation=rot)
+        arrow(x0 + 15, 37.6, x0 + 15, 33.2, "one $S$", tx=4)
+        arrow(x0 + 15, 12.0, x0 + 15, 6.8, "answer for this $S$", tx=8.5)
+    ax.text(84, 22.5, "⋯  one QPU for\neach other $S$,\nall at the same time", fontsize=8, ha="center", va="center", linespacing=1.3)
+    box(14, -1.5, 72, 7.5, "Add up the answers, each weighted by how likely its $S$ is")
+    return fig
+
+
+def fig_load(D: dict) -> plt.Figure:
+    """Fig 16: the one difference between IQAE split and RB+IQAE, as two pipelines: what the
+    quantum computer simulates, and what a normal computer works out beforehand."""
+    fig, ax, box, arrow = diagram(2.75, (-10, 33))
+    q = dict(face="#D6E3F3", edge=SPLIT)
+    c = dict(face="#EFEFEF", edge=MID)
+    for x, kw, lab in ((22, q, "on the quantum computer"), (52, c, "on a normal computer, once, beforehand")):
+        ax.add_patch(FancyBboxPatch((x, 30.2), 3, 2, boxstyle="round,pad=0,rounding_size=0.4", fc=kw["face"], ec=kw["edge"], lw=1))
+        ax.text(x + 4.2, 31.2, lab, fontsize=8, va="center")
+    # IQAE split: the quantum computer simulates everything
+    y = 16
+    ax.text(0.5, y + 4, "IQAE split", fontsize=8.5, va="center", color=SPLIT)
+    steps = [(17, 16, "Shocks land\non countries"), (38, 18, "Each hit country's\npayout is drawn"),
+             (61, 17, "Did the event\nhappen?"), (83, 16, "IQAE: how often\nit happened")]
+    for i, (x, w, t) in enumerate(steps):
+        box(x, y, w, 8, t, **q)
+        if i:
+            px, pw, _ = steps[i - 1]
+            arrow(px + pw + 0.7, y + 4, x - 0.7, y + 4)
+    # RB+IQAE: payouts are averaged beforehand, the quantum computer only places the shocks
+    y = 2
+    ax.text(0.5, y + 4, "RB+IQAE", fontsize=8.5, va="center", color=RBQ)
+    steps = [(17, 16, "Shocks land\non countries"), (38, 40, "Look up the chance of the event\nfor these hits"),
+             (83, 16, "IQAE: average\nof the chances")]
+    for i, (x, w, t) in enumerate(steps):
+        box(x, y, w, 8, t, **q)
+        if i:
+            px, pw, _ = steps[i - 1]
+            arrow(px + pw + 0.7, y + 4, x - 0.7, y + 4)
+    box(38, -9, 40, 5.5, "Table: the exact chance for every way the hits can\nfall, payouts averaged by formula", fs=7.5, **c)
+    arrow(58, -2.8, 58, 1.3)
     return fig
 
 
@@ -825,7 +1005,7 @@ def fig_complexity(D: dict) -> plt.Figure:
         st = r["strata"]
         W, a, L = np.array(st["W"]), np.array(st["a"]) / st["scale"], np.array(st["listed"], bool)
         p = W @ a
-        k = ~L & (W > 1e-4 * p) & (a > 0)
+        k = kept(W, a, L)
         A = ((W[k] * np.sqrt(a[k] * (1 - a[k]))) ** (2 / 3)).sum() ** 1.5
         split += [(A / p / x, r["queries"][str(x)]["IQAE split"]) for x in (0.05, 0.01, 0.001)]
     split = np.array(split)
@@ -967,13 +1147,160 @@ def fig_inputs(D: dict) -> plt.Figure:
     return fig
 
 
+# ------------------------------------------------------------------ captions and Table C
+MODEL = ("Model: earthquakes + rain (ADB rain terms: 2% yearly trigger per country, shared rain at 25% of that rate).")
+QUANTUM = "Quantum = the better of IQAE split and RB+IQAE."
+
+
+def captions(D: dict) -> dict[str, str]:
+    """Caption text per figure, numbers from the data (A4). Only for the figures the data allows."""
+    C, out = D.get("cases", {}), {}
+    out["fig1_method"] = ("The risk engine (Phase 2 prototype). Exact = compiled listing or story merging, whichever "
+                          "finishes within the 60 s harness deadline; it handles ADB, Central Asia and 40 countries. Otherwise the shared shocks are split by "
+                          "their number S: few shocks listed exactly, the rest by the method with the fewest queries (RB-MC, "
+                          "IQAE split or RB+IQAE). The strata run in parallel on separate processors (distributed by shock "
+                          f"count). {MODEL}")
+    out["fig2_dependence"] = ("Dependence between the five countries in the World Bank earthquake catalogue. A hit is a loss of "
+                              "at least USD 50m, the lowest attachment the organisers' holdout contracts can draw "
+                              "(qjlb/holdout.py: attachment ~ U(50m, 400m)). (a) ρ = λ_ab/√(λ_a λ_b), the correlation of the "
+                              "yearly hit counts (not Spearman). (b) Share of the 37,309 events that hit at least one country. "
+                              "(c) ρ against the loss that counts as a hit; the levels span the holdout attachment range.")
+    if "pairs" in D:
+        P = D["pairs"]
+        out["fig3_calibration"] = ("Appendix. (a) Joint hits per pair, (model − data)/√model, before and after calibration: the "
+                                   "largest EM class (93% of events) hit each country independently, so it created joint hits "
+                                   "the data does not have; it is replaced by one Poisson stream per country with the same hit "
+                                   "rates. z uses the model's expected count also where the data has none "
+                                   f"(e.g. {P['names'][7]}: data {P['data'][7]:.0f}, before {P['before'][7]:.3g}, after {P['after'][7]:.3g}). "
+                                   "(b) Contract targets of the earthquake catalogue; error = model ÷ catalogue − 1 "
+                                   "(model_a_pairs / model_a_classes).")
+    if "overlap" in D:
+        ws = sorted({r[0] for r in D["overlap_exact"]["0.5"]})
+        out["fig4_overlap"] = ("20 identical countries on a ring, each with two neighbours; a shock hits w consecutive countries "
+                               f"(points at w = {', '.join(map(str, ws))}). Own risk is fixed, so shared shocks per term = "
+                               "n·s·0.119/w: wider shocks are rarer, so the solver lists fewer cases. s = share of each "
+                               "country's paying quakes that are shared.")
+    if "limits" in D:
+        L = D["limits"]
+        tw = "treewidth" in L[0]
+        out["fig5_exact_limits"] = (("Exact = the faster of two solvers, compiled listing (L: fast with few shocks) and story "
+                                     "merging (M: fast on narrow country–shock graphs); " if tw else "Exact = story merging (older run); ")
+                                    + "breaks = both take more than 60 s (the harness deadline). 4% = ADB's yearly chance of a payment "
+                                    "(brief, Table 1: KGZ 3.9%, TJK 3.9%); f = 3, 10 give 11%, 33%. Irregular groups: each shock "
+                                    "hits a random set of w countries, every country is in w sets (e.g. w = 2: {1,4}, {2,6}, "
+                                    "{3,5}, …); an assumption standing for several perils that group countries differently."
+                                    + (" Shade: predicted cost of a standard exact method, 5^treewidth of the country–shock graph "
+                                       "(min-fill-in upper bound, networkx); tw in each cell. Merging breaks where the treewidth "
+                                       "is large, listing where shocks are many; exact breaks only where both hold. Cross-check "
+                                       "of listing against brute force: limits_check.json." if tw else "") + f" {MODEL}")
+    if "hard" in D:
+        h = D["hard"]["0.5|loss > T"]
+        S, W, a, L = (np.array(h[k]) for k in ("S", "W", "a", "listed"))
+        ok = shown_S(h)
+        share = W * a / (W @ a)
+        big = ok & ~L.astype(bool) & (share >= 0.1)  # the strata that carry most of P(L>T)
+        out["fig6_shock_split"] = (f"40 countries, T = 50% of the total limit, P(L>T) = {fmt_p_text(h['p'])}. Shock counts shown: "
+                                   f"S = {S[ok].min()}…{S[ok].max()}, those listed exactly (S ≤ {S[L.astype(bool)].max()}) and "
+                                   "those with P(S)·a_S ≥ 10⁻⁴·P(L>T) (the rule the code uses). (b) is P(S)·a_S / P(L>T), the "
+                                   "share each S contributes, not a CDF. (c) Grover steps: after k steps P(flag) = "
+                                   "sin²((2k+1)θ), with sin²θ = a. For relative error δ, k_max ≈ 2/(δ√a). One circuit: a = "
+                                   f"P(L>T), tiny, so k_max is deep. Split: the strata that carry {100 * share[big].sum():.0f}% of "
+                                   f"P(L>T) (S = {S[big].min()}–{S[big].max()}) have a_S = {fmt_p_text(a[big].min())} to "
+                                   f"{fmt_p_text(a[big].max())}, {a[big].min() / h['p']:,.0f} to {a[big].max() / h['p']:,.0f} times "
+                                   f"P(L>T), so k_max is {np.sqrt(a[big].min() / h['p']):.0f} to {np.sqrt(a[big].max() / h['p']):.0f} "
+                                   f"times shorter. {MODEL}")
+    out["fig7_circuit_check"] = ("Dots: P(flag = 1) from a state-vector simulation of the circuit after k Grover steps; line: "
+                                 "theory sin²((2k+1)θ) with θ from the exact a. T = 75% only so that a is neither tiny nor near 1, "
+                                 "so the oscillation is visible; this is a correctness test.")
+    if C:
+        out["fig8_queries_all"] = ("Relative error against queries, T = 50% of the total limit in every row (loss > T, stop-loss); "
+                                   "40 countries: joint payment and exhaustion at the middle rarity. RB-MC and RB+IQAE use the "
+                                   "same exact payoff given where shocks land; RB+IQAE gains only below about 0.1–0.5% error "
+                                   f"(1/ε against 1/ε²). {QUANTUM} {MODEL}")
+        F = C.get("forty", [])
+        if F:
+            ps = {k: ", ".join(fmt_p_text(prob_of(r, F)) for r in levels(F, k)) for k, _ in KINDS}
+            out["fig9_queries_40countries"] = ("40 countries (one layout, seed 0), three rarities per question: P = "
+                                               + "; ".join(f"{nm} {ps[k]}" for k, nm in KINDS)
+                                               + ". \"Tie (both at fixed minimum)\": RB-MC at its pilot (≤ 1.1 × pilot) and the "
+                                               "quantum method at its first IQAE budget, so the comparison is between two fixed "
+                                               f"costs. {QUANTUM} {MODEL}")
+            if "seconds" in F[0]:
+                rb = max(r["seconds"]["rb"] for r in F)
+                out["fig10_runtime"] = (f"Time to 5% error. RB-MC answers in under {rb:.2g} s everywhere: no speed claim. IQAE: "
+                                        "queries × T gates per call of its own circuit / 10⁶ T gates per second; RB+IQAE costed "
+                                        "with its own loader (quantum.resources.t_count_rb: no payout registers, no adder). "
+                                        f"x: P(event), stop-loss at P(L > its threshold). {MODEL}")
+    if "regime" in D:
+        out["fig11_method_map"] = ("(a) Measured border of exact (the better of story merging and compiled listing, 60 s) and "
+                                   "the listing border predicted from the case count: listing is feasible while Σ_{S≤S*} C(G+S−1, S) ≤ 2·10⁹ (about 12 s compiled), S* "
+                                   "the smallest S with P(S > S*) < 10⁻¹⁰. (b) Winner along the wanted error (RB-MC queries "
+                                   "(sd/ε)² + pilot against the quantum curves); white = within 1.3×. (b) and (c) use the same "
+                                   "data: one layout (seed 0). (c) Best classical = exact for ADB and Central Asia (instant), "
+                                   f"RB-MC for 40 countries. {QUANTUM} {MODEL}")
+    if "robust7" in D:
+        out["fig12_scaling"] = ("Queries for 1% error against P(event): median of five layouts (band: middle three); Fig 9 shows "
+                                "one layout (seed 0), so values differ by the layout spread. Expected loss is left out: it is "
+                                f"not a rare event and is exact by formula. {MODEL}")
+    out["fig13_rb_loader"] = ("The RB+IQAE circuit for one number of shared shocks S. Load (dashed) sets up one random "
+                              "scenario: 1. the S shocks land on country groups; 2. the hits of each country are counted; "
+                              "3. the countries are sorted into a pattern: how many were hit 0, 1, 2, 3 and 4+ times; 4. the "
+                              "chance of the event for that pattern is looked up and the answer qubit is set to 1 with that "
+                              "chance. The table is worked out once on a normal computer, payouts averaged by formula, so the "
+                              "circuit holds no payout or total-loss registers. IQAE repeats Load (and its undo) and reads the "
+                              "answer qubit; how often it reads 1 is the average chance for this S. In the code the looked-up "
+                              "chance is rescaled to (μ_S − lo_S)/(hi_S − lo_S), [lo_S, hi_S] its proven range, and scaled "
+                              "back afterwards. Grey text: a small example.")
+    out["fig17_qpu_jobs"] = ("How the quantum work is spread, the same for IQAE split and RB+IQAE. A normal computer works "
+                             "out how likely each number of shared shocks S is (Poisson formula); small S are worked out "
+                             "exactly, every other kept S (P(S)·μ_S ≥ 1e-4·μ) runs on its own QPU, all at the same time. On "
+                             "each QPU, Load sets up one random scenario with S shocks and IQAE estimates the answer for that "
+                             "S. The answers are added up, each weighted by P(S). The two methods differ only inside Load "
+                             "(Fig 16).")
+    out["fig16_load_methods"] = ("Where IQAE split and RB+IQAE differ. IQAE split simulates everything on the quantum computer: "
+                                 "where the shocks land, each hit country's payout, and whether the event happened; IQAE then "
+                                 "estimates how often it happened. RB+IQAE simulates only where the shocks land. The chance of "
+                                 "the event for each way the hits can fall is worked out beforehand on a normal computer, "
+                                 "payouts averaged by formula, and the quantum computer looks it up; IQAE then estimates the "
+                                 "average of those chances. Less is left random on the quantum computer: no payout or "
+                                 "total-loss registers (fewer qubits), and the answer varies less (fewer queries). In the code "
+                                 "IQAE works on the rescaled chance (μ_S − lo_S)/(hi_S − lo_S), [lo_S, hi_S] its proven range; "
+                                 "the result is scaled back afterwards.")
+    out["fig14_complexity"] = ("Split formula: N ≈ c·(Σ_S (W_S √(a_S(1−a_S)))^{2/3})^{3/2} / (δP); RB+IQAE: the same with "
+                               "√((a_S−lo_S)(hi_S−a_S)). Derivation: RB deep-dive note. (b), (c): 40 countries, middle rarity, the "
+                               f"same run (seed 0) as Fig 9 and Fig 11. {MODEL}")
+    return out
+
+
+def budget_markdown(rows: list[dict]) -> str:
+    """Table C as markdown: relative error of every method at a fixed budget."""
+    cols = ["Monte Carlo", "Sobol", "stratified", "importance", "RB-MC", "IQAE one", "IQAE split", "RB+IQAE"]
+
+    def cell(v):
+        return "–" if v is None else "exact" if v == 0 else f"{100 * v:.2g}%"
+
+    out = ["# Table C: relative error at a fixed budget (the brief's metric)", "",
+           "Classical samplers √(base/N), Sobol from its measured curve; RB-MC sd/√(N − pilot); IQAE methods from "
+           "their measured curves (log-log, slope −1 past the end). – = budget below the method's first step, or not run. "
+           + MODEL, ""]
+    for N in sorted({r["budget"] for r in rows}):
+        out += [f"## {N:,} queries" + (" (harness default)" if N == 8192 else ""), "",
+                "| Portfolio | Question | P or value | " + " | ".join(cols) + " |", "|" + "---|" * (len(cols) + 3)]
+        for r in (r for r in rows if r["budget"] == N):
+            v = r["value"]
+            val = f"{v:.2g}" if r["kind"] not in ("loss", "stop") else f"{v:,.0f}"
+            out.append(f"| {r['portfolio']} | {r['target']} | {val} | " + " | ".join(cell(r["error"][c]) for c in cols) + " |")
+        out.append("")
+    return "\n".join(out)
+
+
 FIGURES = {
     "fig1_method": fig_method, "fig2_dependence": fig_dependence, "fig3_calibration": fig_calibration,
     "fig4_overlap": fig_overlap, "fig5_exact_limits": fig_limits, "fig6_shock_split": fig_split,
     "fig7_circuit_check": fig_circuit, "fig8_queries_all": fig_queries_all,
     "fig9_queries_40countries": fig_queries_hard, "fig10_runtime": fig_runtime,
-    "fig11_method_map": fig_regime, "fig12_scaling": fig_scaling, "fig13_loader_circuit": fig_loader,
-    "fig14_complexity": fig_complexity, "fig15_input_cases": fig_inputs,
+    "fig11_method_map": fig_regime, "fig12_scaling": fig_scaling, "fig13_rb_loader": fig_rb_loader,
+    "fig14_complexity": fig_complexity, "fig15_input_cases": fig_inputs, "fig16_load_methods": fig_load, "fig17_qpu_jobs": fig_jobs,
 }
 
 # data each figure reads: "a.b" = key b inside key a; "a.b.0.c" = field c of the first row of a.b
@@ -1034,4 +1361,15 @@ def run(data_dir: Path, out: Path) -> None:
         problems += [f"{name} {p}" for p in outside(fig)]
         plt.close(fig)
         print("  wrote", name)
+    cap = captions(data)
+    order = [1, 2, 3, 4, 5, 13, 16, 17, 6, 7, 8, 9, 12, 11, 10, 14, 15]  # report order
+    text = ["# Figure captions (from figure_data.json)", ""]
+    for k in order:
+        for name in (n for n in FIGURES if n.startswith(f"fig{k}_")):
+            if name in cap and name not in skip:
+                text += [f"**{name}.** {cap[name]}", ""]
+    (out / "figures" / "captions.md").write_text("\n".join(text))
+    if "budget_table" in data:
+        (out / "figures" / "table_fixed_budget.md").write_text(budget_markdown(data["budget_table"]))
+    print("  wrote captions.md" + (" and table_fixed_budget.md" if "budget_table" in data else ""))
     assert not problems, "data outside the axes:\n  " + "\n  ".join(problems)

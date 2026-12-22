@@ -138,3 +138,40 @@ def test_iqae_queries_and_fmt():
     q = figure_data.iqae_queries(curve, np.array([0.9, 0.02, 0.001]))
     assert q[0] == 200 and q[1] == pytest.approx(1e4) and q[2] == pytest.approx(2e5)  # floor, interpolated, slope -1
     assert [figures.fmt(x) for x in (21.3, 589, 17231, 910188, 2e9)] == ["21", "590", "17k", "910k", "2B"]
+
+
+def test_kept_rule_and_rb_t_count():
+    from analysis.compare.common import kept
+    from quantum.resources import t_count, t_count_rb
+
+    W, a, L = np.array([0.5, 0.3, 0.2, 1e-3]), np.array([0.0, 1e-3, 1e-2, 1e-4]), np.array([True, False, False, False])
+    # P(event) = W @ a = 2.3e-3; S=3: W a = 1e-7 < 1e-4 p, dropped; S=0 listed
+    assert kept(W, a, L).tolist() == [False, True, True, False]
+    t, rot, tof, qb = t_count_rb(40, 5, 40, 20, 3402)
+    assert t < t_count(40, 5, 40, 20, rain=True)[0] and qb < t_count(40, 5, 40, 20, rain=True)[3]
+    assert t_count_rb(40, 5, 40, 20, 9000)[0] - t == pytest.approx(8 * (9000 - 3402))  # look-up: 4 T per pattern, twice
+
+
+def test_fmt_p_single_and_budget_table():
+    rows = [fake_row("loss", 2e8)] + [fake_row(k, 1e-3, T=T, level=lv) for lv, T in enumerate((0.3, 0.4, 0.5))
+                                     for k in ("pay", "tail", "stop", "full")]
+    for r in rows:  # as all_cases: T only for the loss thresholds
+        r["strata"]["T"] = r["x"] / 160 if r["kind"] in ("tail", "stop") else None
+    assert figures.fmt_p(1.7e-3) == r"$1.7\times10^{-3}$" and figures.fmt_p(9.97e-4) == r"$1.0\times10^{-3}$"
+    pick = figures.single(rows)
+    assert [r["target"] for r in pick] == ["loss0", "pay1", "tail2", "stop2", "full1"]  # T = 50% for tail and stop
+    small = [fake_row(k, 0.01) for k in ("loss", "pay", "tail", "stop", "full")]
+    for r in small:
+        r["sd"] = None
+    tab = figure_data.fixed_budget_table(dict(adb=small, five=small, forty=rows), budgets=(8192,))
+    r = next(t for t in tab if t["portfolio"] == "40 countries, level 0" and t["kind"] == "tail")
+    assert r["error"]["Monte Carlo"] == pytest.approx(np.sqrt(1e3 / 8192)) and r["error"]["RB-MC"] == pytest.approx(0.5 / np.sqrt(8192 - 500))
+    assert r["error"]["IQAE split"] == pytest.approx(0.3 * np.exp(np.log(0.01) * np.log(8.192) / np.log(100)))
+    assert next(t for t in tab if t["portfolio"] == "ADB, 2 countries")["error"]["RB-MC"] == 0.0  # exact
+
+
+def test_formula_border_falls_with_size():
+    b = np.array(figure_data.formula_border(0.0398, 5, ns=(10, 20, 40, 60)))
+    assert (np.diff(b[:, 1]) <= 0).all() and b[-1, 1] < b[0, 1]
+    n, f = b[2]
+    assert figure_data.landing_cases(int(n), n * 0.5 * 0.0398 * f * 3 / 5) <= figure_data.CASES_MAX
