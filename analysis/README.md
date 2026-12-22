@@ -24,7 +24,7 @@ Run the pipeline from the project `.venv`. The steps marked *qjlb* import the or
 | `model.model_a` | | `model_a_pairs.npz/.json` | five countries, shared sources from joint pairs |
 | `model.model_a` (classes) | `calibrated_seismic.npz` | `model_a_classes.npz/.json` | five countries, sources from the catalogue fit |
 | `model.overlap` | | `overlap.json` | synthetic shared shocks: exact cost and risk |
-| `model.limits` (map) | | `limits.json` | where exact breaks, by group size, frequency and layout |
+| `model.limits` (map) | | `limits.json`, `limits_check.json` | where exact (compiled listing, 60 s) breaks, by group size, frequency and layout; treewidth and 5^treewidth per cell; brute-force cross-check on small portfolios. Up to ~1 h (48 cells, each up to 60 s), ~1.5 GB |
 | `model.limits` (border) | | `limits_border.json` | **slow, ~1 h or more**: exact border against portfolio size, for both exact solvers (story merging `border{w}`, listing with rain `list{w}`) |
 | `compare.corner` | | `corner.json` | MC against RB-MC against IQAE on rare losses |
 | `compare.queries_adb` | | `queries_adb.json`, `queries_adb_cases.json` | *qjlb*; ADB's two bonds, the organisers' samplers |
@@ -36,7 +36,7 @@ Run the pipeline from the project `.venv`. The steps marked *qjlb* import the or
 | `quantum.hardware` | | `hardware.json` | *qjlb*; which circuits fit today's noise |
 | `engine` | | `engine.json` | the risk engine (below) |
 | `figure_data` | all of the above | `figure_data.json` | the only input of `figures` |
-| `figures` | `figure_data.json` | `figures/fig*.pdf` | a figure whose data is missing is skipped |
+| `figures` | `figure_data.json` | `figures/fig*.pdf`, `figures/captions.md`, `figures/table_fixed_budget.md` | a figure whose data is missing is skipped; captions and Table C (error at 8,192 and 10⁵ queries) are built from the data |
 
 ## Methods
 
@@ -83,11 +83,12 @@ Results use the harness format, with 95% intervals and the method and queries of
 
 | Figure | Data from |
 |---|---|
-| fig1 method, fig13 loader circuit | drawing only |
+| fig1 method, fig13 RB+IQAE loader, fig16 Load of the two methods, fig17 QPU jobs | drawing only |
 | fig2 dependence | `catalogue.wb_stats` |
 | fig3 calibration | `catalogue.split_background`, both `model.model_a` runs |
 | fig4 overlap | `model.overlap` |
 | fig5 exact limits | `model.limits` (map) |
+| Table C, fixed budget | `compare.queries_adb`, `compare.all_cases` |
 | fig6 shock split | `compare.all_cases` |
 | fig7 circuit check | `circuit_small`, `circuit_strata` |
 | fig8 queries, all portfolios | `compare.queries_adb`, `compare.all_cases` |
@@ -103,6 +104,28 @@ To redraw from the outputs that already exist, without recomputing anything:
 ```bash
 python -m analysis --data-dir $H/data --steps compare.benchmark figure_data figures
 ```
+
+## Reproduce the Phase 2 draft
+
+`out/` is not in git: whoever reproduces the draft runs the steps below. Every step uses `--seed 0` by default. Timings (seconds) are from one machine and will differ.
+
+| Draft item | Command (from `adb-challenge/`, `H` as above) | Output |
+|---|---|---|
+| Fig 1, shared events | `--steps catalogue.wb_stats` | `wb_stats.json` |
+| Table 2, direct grouping | `--steps model.model_a` | `model_a_pairs.json` |
+| Table 3, other assumptions | `python check_assumptions.py $H/data` | printed only |
+| Overlap at 20 countries (Section 3) | `--steps model.overlap` | `overlap.json` |
+| Table 4, exact solver; Section 9, engine and its run time | `--steps engine` | `engine.json` (`seconds`) |
+| Listing at 40 countries, treewidth (Section 4, LATER) | `--steps model.limits` (slow, see above) | `limits_border.json`, `limits.json` |
+| Section 4.2, 40-country reference | built inside `compare.all_cases` | `all_cases_forty.json` |
+| Table 5, ADB and five countries | `--steps compare.queries_adb compare.all_cases` | `queries_adb_cases.json`, `all_cases_five.json` |
+| Table 6, Fig 5, Tables 7 and 8 | `--steps compare.all_cases compare.benchmark` | `all_cases_forty.json`, `benchmark.csv` |
+| Table 9, rarity exponents (five layouts) | `--steps compare.all_cases` | `all_cases_robust.json` |
+| 3-qubit noise test | `--steps quantum.hardware` | `hardware.json` |
+| Figures | `--steps figure_data figures` | `figures/` |
+| Organisers' test, 10 repeats | the organisers' harness on `team_solver.py`, with `ANGELQ_METHOD=exact` (the default is `distributed_iqae`) | the organisers' report, not in `out/` |
+
+All `--steps` lines are `python -m analysis --data-dir $H/data --steps ...`.
 
 ## Tests
 
