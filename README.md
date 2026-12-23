@@ -65,7 +65,7 @@ The five targets are expected loss, the probability all bonds pay, the probabili
 
 Phase 2 scales the problem from 2 to 40 countries, with earthquakes and rain everywhere. It does two things:
 
-- benchmarks eight methods on every portfolio and target: the brief's four samplers, Rao–Blackwell MC, IQAE with one circuit, IQAE split by shared shocks, and RB+IQAE;
+- benchmarks eight methods on every portfolio and target: the brief's four samplers, Rao–Blackwell MC, IQAE with one circuit, IQAE split by shared shocks, and RB+IQAE; on ADB's two countries and the five Central Asian countries, distributed IQAE is a ninth;
 - adds a risk engine that picks the cheapest method for each target.
 
 ```bash

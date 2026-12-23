@@ -26,7 +26,7 @@ from analysis.figure_data import TIE  # noqa: E402
 WIDTH = 6.5
 
 # one colour per method, the same in every figure
-SPLIT, MONO, RB, RBQ = "#1B4FA0", "#6FA8DC", "#E2711D", "#009E73"
+SPLIT, MONO, RB, RBQ, DIST = "#1B4FA0", "#6FA8DC", "#E2711D", "#009E73", "#8E44AD"
 DARK, MID, LIGHT = "#333333", "#808080", "#B5B5B5"
 METHOD = {  # name: colour, line style, width
     "Monte Carlo": (LIGHT, "-", 1.2),
@@ -37,6 +37,7 @@ METHOD = {  # name: colour, line style, width
     "IQAE, one circuit": (MONO, "-", 1.5),
     "IQAE, split by shocks": (SPLIT, "-", 2.2),
     "Rao–Blackwell + IQAE": (RBQ, "-", 2.2),
+    "IQAE, distributed": (DIST, "--", 1.6),
 }
 
 
@@ -501,6 +502,7 @@ def method_legend(where, names: list[str], **kw):
 
 
 ALL_METHODS = ["Monte Carlo", "Sobol", "stratified", "importance", "IQAE, one circuit", "IQAE, split by shocks", "Rao–Blackwell MC", "Rao–Blackwell + IQAE"]
+WITH_DIST = ALL_METHODS + ["IQAE, distributed"]  # figure 8: distributed IQAE runs on 2 and 5 countries
 QUESTIONS = ["Expected loss", "Joint payment", "Loss > T", "Stop-loss", "Joint exhaustion"]
 
 
@@ -555,8 +557,9 @@ def error_panel(ax, r: dict, xlim: tuple[float, float]) -> None:
         method_line(ax, "Rao–Blackwell MC", x, y)
         if y[(x >= xlim[0]) & (x <= xlim[1])].max(initial=0) < FLOOR_Y:
             hidden.append("RB-MC")
-    for k, nm in (("one", "IQAE, one circuit"), ("split", "IQAE, split by shocks"), ("rb_iqae", "Rao–Blackwell + IQAE")):
-        if k not in r:  # RB+IQAE: 40 countries only (2 and 5 are exact)
+    for k, nm in (("one", "IQAE, one circuit"), ("split", "IQAE, split by shocks"), ("rb_iqae", "Rao–Blackwell + IQAE"),
+                  ("distributed", "IQAE, distributed")):
+        if k not in r:  # RB+IQAE: 40 countries only (2 and 5 are exact); distributed: 2 and 5 countries only
             continue
         x, y = map(np.array, r[k])
         first = np.argmax(np.diff(np.r_[x, np.inf]) > 0)
@@ -590,7 +593,7 @@ def fig_queries_all(D: dict) -> plt.Figure:
         axes[i, 4].text(1.05, 0.5, row, transform=axes[i, 4].transAxes, rotation=270, va="center", fontsize=9)
     fig.supxlabel("Queries", fontsize=9, y=0.02)
     fig.supylabel("Relative error", fontsize=9, x=0.02)
-    method_legend(fig, ALL_METHODS, loc="upper center", bbox_to_anchor=(0.53, 0.01), ncol=4, columnspacing=1.4)
+    method_legend(fig, WITH_DIST, loc="upper center", bbox_to_anchor=(0.53, 0.01), ncol=5, columnspacing=1.2)
     return fig
 
 
@@ -1216,7 +1219,11 @@ def captions(D: dict) -> dict[str, str]:
         out["fig8_queries_all"] = ("Relative error against queries, T = 50% of the total limit in every row (loss > T, stop-loss); "
                                    "40 countries: joint payment and exhaustion at the middle rarity. RB-MC and RB+IQAE use the "
                                    "same exact payoff given where shocks land; RB+IQAE gains only below about 0.1–0.5% error "
-                                   f"(1/ε against 1/ε²). {QUANTUM} {MODEL}")
+                                   "(1/ε against 1/ε²). Distributed IQAE (top two rows): one 5-qubit circuit per country and "
+                                   "shock state, one QPU per country, combined classically; its queries are the ones spent on that "
+                                   "question. ADB: simulated circuits, 10 shock states; 5 countries: each circuit's exact "
+                                   "statistics, 420 shock states. Not run on 40 countries (it lists every shock state, 2·5⁴⁰ of them). "
+                                   f"{QUANTUM} {MODEL}")
         F = C.get("forty", [])
         if F:
             ps = {k: ", ".join(fmt_p_text(prob_of(r, F)) for r in levels(F, k)) for k, _ in KINDS}
@@ -1274,7 +1281,7 @@ def captions(D: dict) -> dict[str, str]:
 
 def budget_markdown(rows: list[dict]) -> str:
     """Table C as markdown: relative error of every method at a fixed budget."""
-    cols = ["Monte Carlo", "Sobol", "stratified", "importance", "RB-MC", "IQAE one", "IQAE split", "RB+IQAE"]
+    cols = ["Monte Carlo", "Sobol", "stratified", "importance", "RB-MC", "IQAE one", "IQAE split", "RB+IQAE", "IQAE distributed"]
 
     def cell(v):
         return "–" if v is None else "exact" if v == 0 else f"{100 * v:.2g}%"
@@ -1289,7 +1296,7 @@ def budget_markdown(rows: list[dict]) -> str:
         for r in (r for r in rows if r["budget"] == N):
             v = r["value"]
             val = f"{v:.2g}" if r["kind"] not in ("loss", "stop") else f"{v:,.0f}"
-            out.append(f"| {r['portfolio']} | {r['target']} | {val} | " + " | ".join(cell(r["error"][c]) for c in cols) + " |")
+            out.append(f"| {r['portfolio']} | {r['target']} | {val} | " + " | ".join(cell(r["error"].get(c)) for c in cols) + " |")
         out.append("")
     return "\n".join(out)
 

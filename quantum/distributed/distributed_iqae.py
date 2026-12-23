@@ -1,16 +1,25 @@
-"""Distributed IQAE with independent conditional circuits and classical portfolio aggregation."""
+"""Distributed IQAE with independent conditional circuits and classical portfolio aggregation.
+
+run_distributed_iqae takes an ADB-style Portfolio; distributed_iqae takes any shock model
+(state probabilities pz, country outcome laws cond[i, z, x], losses[i, x] in USD and the
+threshold), e.g. the five Central Asian countries of analysis/model/model_a. device="oracle"
+draws each local circuit's measurements from its exact statistics (quantum.iqae.GroverModel)
+instead of simulating it with PennyLane.
+"""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from time import perf_counter
+from types import SimpleNamespace
 
 import numpy as np
 
-from ..iqae import iqae
+from ..iqae import GroverModel, iqae
 from ..monolithic.circuits import (
     DEFAULT_DEVICE,
     DEVICES,
@@ -53,6 +62,9 @@ class QPUWork:
     shots: int
     forward_preparations: int
     inverse_preparations: int
+    # queries (A or A^dagger) spent on each target, in TARGETS order; exceedance and stop-loss
+    # share the loss-distribution tasks, so both are charged all of them
+    target_queries: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -135,6 +147,7 @@ def _run_group(laws, epsilon, alpha, shots, max_rounds, seed, device):
     rng = np.random.default_rng(seed)
     estimates = []
     paid_tasks = total_shots = queries = 0
+    by_task = {"loss": 0, "pay": 0, "exhausted": 0, "distribution": 0}
     for law in laws:
         prep = _local_preparation(law)
         active = law.probabilities > 0
@@ -145,8 +158,11 @@ def _run_group(laws, epsilon, alpha, shots, max_rounds, seed, device):
                 value = float(possible[0])
                 row.append(Estimate(value, value, value))
                 continue
-            circuit = _local_oracle(law, values, prep)
-            sampler = CircuitSampler(circuit, grover_operator(circuit, aux=0), chunk=4, device=device)
+            if device == "oracle":  # the local circuit's exact statistics: amplitude = mean of values
+                sampler = GroverModel(float(np.clip(law.probabilities @ values / law.probabilities.sum(), 0.0, 1.0)))
+            else:
+                circuit = _local_oracle(law, values, prep)
+                sampler = CircuitSampler(circuit, grover_operator(circuit, aux=0), chunk=4, device=device)
             fitted = iqae(sampler, epsilon * TASK_EPSILON_SCALE.get(t, 1.0), alpha=alpha, shots=shots,
                           rng=rng, max_rounds=max_rounds)
             lo, hi = fitted.ci
@@ -157,6 +173,7 @@ def _run_group(laws, epsilon, alpha, shots, max_rounds, seed, device):
             paid_tasks += 1
             total_shots += fitted.shots
             queries += fitted.queries
+            by_task[("loss", "pay", "exhausted")[t] if t < 3 else "distribution"] += fitted.queries
         estimates.append(row)
     first = laws[0]
     work = QPUWork(
@@ -166,6 +183,7 @@ def _run_group(laws, epsilon, alpha, shots, max_rounds, seed, device):
         total_shots,
         (queries + total_shots) // 2,
         (queries - total_shots) // 2,
+        (by_task["loss"], by_task["pay"], by_task["distribution"], by_task["distribution"], by_task["exhausted"]),
     )
     return estimates, work
 
@@ -234,16 +252,44 @@ def run_distributed_iqae(
     device: str = DEFAULT_DEVICE,
 ) -> DistributedIQAEResult:
     """Estimate all targets using independent local circuits, with one QPU per group."""
+    started = perf_counter()
+    pz, cond = shock_model(portfolio)
+    return distributed_iqae(pz, cond, outcome_losses(portfolio), portfolio.threshold, groups=groups, capacities=capacities,
+                            epsilon=epsilon, alpha=alpha, shots=shots, max_rounds=max_rounds, seed=seed, parallel=parallel,
+                            device=device, unit=loss_unit(portfolio), started=started)
+
+
+def distributed_iqae(
+    pz: np.ndarray,
+    cond: np.ndarray,
+    losses: np.ndarray,
+    threshold: float,
+    *,
+    groups: tuple[tuple[int, ...], ...] | None = None,
+    capacities: tuple[int, ...] | None = None,
+    epsilon: float = 0.02,
+    alpha: float = 0.05,
+    shots: int = 256,
+    max_rounds: int = 12,
+    seed: int = 1729,
+    parallel: bool = False,
+    device: str = DEFAULT_DEVICE,
+    unit: float | None = None,
+    started: float | None = None,
+) -> DistributedIQAEResult:
+    """Distributed IQAE on any shock model: pz[z] = P(shock state z), cond[i, z, x] =
+    P(country i has outcome x = 2q + r | z), losses[i, x] = its loss in USD, threshold in USD.
+    unit: common loss unit (default: the gcd of the losses)."""
     if not 0 < epsilon < 0.5 or not 0 < alpha < 1:
         raise ValueError("Require 0 < epsilon < 0.5 and 0 < alpha < 1")
     if shots < 1 or max_rounds < 1:
         raise ValueError("Shots and max_rounds must be positive")
-    started = perf_counter()
-    assignment, widths = _groups(portfolio, groups, capacities)
-    pz, cond = shock_model(portfolio)
+    started = perf_counter() if started is None else started
+    shape = SimpleNamespace(n=cond.shape[0], threshold=threshold)  # what _groups and _aggregate read
+    assignment, widths = _groups(shape, groups, capacities)
     occupied = np.flatnonzero(pz > 0)
-    unit = loss_unit(portfolio)
-    units = np.rint(outcome_losses(portfolio) / unit).astype(np.int64)
+    unit = float(math.gcd(*np.rint(losses).astype(np.int64).ravel())) if unit is None else unit
+    units = np.rint(losses / unit).astype(np.int64)
     laws_by_qpu = [
         tuple(_group_law(group, width, cond[:, z], units) for z in occupied)
         for group, width in zip(assignment, widths, strict=True)
@@ -266,7 +312,7 @@ def run_distributed_iqae(
         runs = [run_device(job) for job in jobs]
     measured = perf_counter()
     estimates, work = zip(*runs, strict=True)
-    targets = _aggregate(portfolio, unit, pz[occupied], laws_by_qpu, estimates)
+    targets = _aggregate(shape, unit, pz[occupied], laws_by_qpu, estimates)
     return DistributedIQAEResult(
         targets, work, len(occupied), ready - started, measured - ready, perf_counter() - measured
     )

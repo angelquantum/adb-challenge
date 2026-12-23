@@ -1,8 +1,10 @@
 """Queries on ADB's two-country benchmark, all five targets.
 
 Baselines: the organisers' own samplers from qjlb (mc, qmc, stratified, importance).
-Quantum: IQAE with one circuit ("today"), and IQAE split by shared shocks (shared quakes
-0..4+ x shared rain yes/no: 10 cases weighted by formula). IQAE is noiseless.
+Quantum: IQAE with one circuit ("today"), IQAE split by shared shocks (shared quakes
+0..4+ x shared rain yes/no: 10 cases weighted by formula), and distributed IQAE
+(quantum.distributed: one 5-qubit PennyLane circuit per country and case, on two simulated
+QPUs, combined classically). IQAE is noiseless.
 For each method: the budget (queries) at which the relative RMSE over repeated runs reaches
 each wanted accuracy. Query = one sampled 3-year path, or one call of A or A-dagger.
 """
@@ -18,7 +20,7 @@ import numpy as np
 from scipy.stats import poisson
 
 from analysis.compare.all_cases import analyse
-from analysis.compare.common import budget_for
+from analysis.compare.common import budget_for, distributed_curve
 from analysis.model.model_a import Q, cap_conv, powers, stream_pmf
 
 if TYPE_CHECKING:  # qjlb is imported only where it is used, so other steps run without it
@@ -81,8 +83,27 @@ def sampler_curves(
 
 
 # ---------------------------------------------------------------- quantum
+def adb_distributed(scenario: str, exact: np.ndarray, reps: int, seed: int) -> list[list[np.ndarray]] | None:
+    """Distributed IQAE curve (common.distributed_curve) on the 2-country ADB portfolio of
+    `scenario`, simulated PennyLane circuits. None when the scenario is not built in, or its
+    exact values differ from the organisers' model."""
+    from quantum.distributed.distributed_iqae import run_distributed_iqae
+    from quantum.portfolio import TARGETS, adb_portfolio, exact_targets
+
+    try:
+        pf = adb_portfolio(2, scenario)
+    except ValueError:
+        print(f"  distributed IQAE: no built-in scenario {scenario!r}, skipped")
+        return None
+    mine = np.array([exact_targets(pf)[k] for k in TARGETS])
+    if np.abs(mine / exact - 1).max() > 1e-6:
+        print(f"  distributed IQAE: {scenario} differs from the organisers' exact values, skipped")
+        return None
+    return distributed_curve(lambda eps, sd: run_distributed_iqae(pf, epsilon=eps, seed=sd), exact, reps, seed, "ADB")
+
+
 # ---------------------------------------------------------------- run
-def run_scenario(path: Path, rels: list[float], reps: int, seed: int) -> tuple[list[dict], list[dict]]:
+def run_scenario(path: Path, rels: list[float], reps: int, seed: int, dist_reps: int = 8) -> tuple[list[dict], list[dict]]:
     """All methods on one ADB scenario file; prints one table per accuracy. Returns the table
     rows and, per target, the full comparison row of all_cases.analyse (curves for the figures)."""
     from qjlb.bond import BOND_METHODS, BondModel
@@ -101,26 +122,33 @@ def run_scenario(path: Path, rels: list[float], reps: int, seed: int) -> tuple[l
         x = float(model.threshold) if kind in ("tail", "stop") else None  # USD here, quarters in all_cases
         cases.append(analyse(nm, (kind, x, scale[t]), w, vals[:, t], sure, {NAME[m]: float(v[t]) for m, v in var1.items()},
                              [sb, srmse[:, t]], None, 0, reps, seed + 100 * t))
+    dist = adb_distributed(path.stem, exact, dist_reps, seed + 7000)
+    for t, row in enumerate(cases):
+        if dist is not None:
+            row["distributed"] = dist[t]
+        for rel, q in row["queries"].items():
+            q["IQAE distributed"] = budget_for(*dist[t], float(rel)) if dist is not None else None
     rows = []
     for rel in rels:
         print(f"queries for {rel:.0%} relative error")
         print(f"  {'target':>14} {'exact':>10} " + " ".join(f"{NAME[m]:>11}" for m in BASELINES)
-              + f" {'IQAE today':>11} {'IQAE split':>11} {'best classical':>14} {'ratio today':>11} {'ratio split':>11}")
+              + f" {'IQAE today':>11} {'IQAE split':>11} {'IQAE dist':>11} {'best classical':>14} {'ratio today':>11} {'ratio split':>11}")
         for t, nm in enumerate(SHORT):
             b = [var1[m][t] / rel**2 if m != "qmc" else budget_for(sb, srmse[:, t], rel) for m in BASELINES]
             q = cases[t]["queries"][str(rel)]
-            today, split = q["IQAE one"], q["IQAE split"]
+            today, split, dq = q["IQAE one"], q["IQAE split"], q["IQAE distributed"]
             j = int(np.argmin(b))
             print(f"  {nm:>14} {exact[t]:>10.3g} " + " ".join(f"{x:>11.3g}" for x in b)
-                  + f" {today:>11.3g} {split:>11.3g} {NAME[BASELINES[j]]:>14} {b[j] / today:>10.2f}x {b[j] / split:>10.2f}x")
+                  + f" {today:>11.3g} {split:>11.3g} {'-' if dq is None else format(dq, '.3g'):>11}"
+                  + f" {NAME[BASELINES[j]]:>14} {b[j] / today:>10.2f}x {b[j] / split:>10.2f}x")
             rows.append(dict(scenario=path.stem, rel=rel, target=nm, exact=exact[t], **{m: x for m, x in zip(BASELINES, b)},
-                             iqae_today=today, iqae_split=split))
+                             iqae_today=today, iqae_split=split, iqae_distributed=dq))
     return rows, cases
 
 
 def run(
     data_dir: Path, out: Path, scenarios: list[Path] = (), rels: list[float] = (0.05, 0.01), reps: int = 200,
-    seed: int = 0,
+    seed: int = 0, dist_reps: int = 8,
 ) -> list[dict]:
     """run_scenario for each ADB scenario (default: <harness>/scenarios/adb-base.json, next to
     data_dir); write queries_adb.json and queries_adb_cases.json."""
@@ -128,7 +156,7 @@ def run(
     scenarios = scenarios or [data_dir.parent / "scenarios" / "adb-base.json"]
     rows, cases = [], {}
     for path in scenarios:
-        r, cases[path.stem] = run_scenario(path, rels, reps, seed)
+        r, cases[path.stem] = run_scenario(path, rels, reps, seed, dist_reps)
         rows += r
     to_list = lambda o: o.tolist() if isinstance(o, np.ndarray) else float(o)  # json can't write arrays
     (out / "queries_adb.json").write_text(json.dumps(rows, indent=2, default=float))

@@ -27,8 +27,8 @@ Run the pipeline from the project `.venv`. The steps marked *qjlb* import the or
 | `model.limits` (map) | | `limits.json`, `limits_check.json` | where exact (compiled listing, 60 s) breaks, by group size, frequency and layout; treewidth and 5^treewidth per cell; brute-force cross-check on small portfolios. Up to ~1 h (48 cells, each up to 60 s), ~1.5 GB |
 | `model.limits` (border) | | `limits_border.json` | **slow, ~1 h or more**: exact border against portfolio size, for both exact solvers (story merging `border{w}`, listing with rain `list{w}`) |
 | `compare.corner` | | `corner.json` | MC against RB-MC against IQAE on rare losses |
-| `compare.queries_adb` | | `queries_adb.json`, `queries_adb_cases.json` | *qjlb*; ADB's two bonds, the organisers' samplers |
-| `compare.all_cases` | `model_a_pairs.npz` | `all_cases_{five,forty,robust}.json` | every method on 5 and 40 countries, 7 layouts |
+| `compare.queries_adb` | | `queries_adb.json`, `queries_adb_cases.json` | *qjlb*; ADB's two bonds, the organisers' samplers, distributed IQAE (~4 min, PennyLane circuits) |
+| `compare.all_cases` | `model_a_pairs.npz` | `all_cases_{five,forty,robust}.json` | every method on 5 and 40 countries, 7 layouts; distributed IQAE on 5 countries (~40 s) |
 | `compare.benchmark` | `queries_adb_cases.json`, `all_cases_*.json` | `benchmark.csv`, `benchmark.json` | the full benchmark table (below) |
 | `quantum.rb_iqae.rb_iqae` | | (prints only) | exact listing at 40 countries with rain (~45 s, ~3 GB); regions part **~10 min** |
 | `quantum.monolithic.circuit_small` | | `circuit_small.json` | PennyLane; 15-wire circuit against brute force |
@@ -49,12 +49,13 @@ All methods answer the same five targets: expected loss, joint payment, loss > T
 | IQAE, one circuit | quantum | one amplitude for the whole target |
 | IQAE split by shocks | quantum | one IQAE per number of shared shocks; the few-shock cases exactly |
 | RB+IQAE | quantum | as the split, but IQAE only locates the mean inside the proven range [lo, hi] of each case |
+| IQAE, distributed | quantum | 2 and 5 countries: one 5-qubit circuit per country and shock state, one QPU per country, combined classically |
 
 The quantum runs are simulated without noise. A query is one sampled path, or one call of A or A†. `t_count` in `quantum/resources.py` gives the T gates, Toffoli gates and logical qubits of a real run.
 
 ## Benchmark
 
-`compare.benchmark` takes the query counts from `queries_adb` and `all_cases` and joins them into one table. It has one row per portfolio, target and accuracy (5%, 1%, 0.1%), and lists every method together with the best classical method, the best quantum method and the quantum gain over the brief's samplers and over RB-MC. "exact" means that every case is listed exactly, so no sampling is needed (ADB and the five countries). The step takes about a second, so it can be re-run any time.
+`compare.benchmark` takes the query counts from `queries_adb` and `all_cases` and joins them into one table. It has one row per portfolio, target and accuracy (5%, 1%, 0.1%), and lists every method together with the best classical method, the best quantum method and the quantum gain over the brief's samplers and over RB-MC. Distributed IQAE has numbers for ADB and the five countries. On ADB its circuits are simulated with PennyLane (10 shock states). On the five countries, 420 shock states × 5 countries are too many circuits to simulate, so each local circuit's measurements are drawn from its exact statistics, as for the other IQAE methods at 40 countries. It is not run on 40 countries, where it would have to list 2 × 5⁴⁰ shock states. Its queries for loss > T and stop-loss are those of the whole loss distribution, which both targets need. "exact" means that every case is listed exactly, so no sampling is needed (ADB and the five countries). The step takes about a second, so it can be re-run any time.
 
 ## Engine
 
@@ -152,8 +153,8 @@ Measured on 22 Dec 2026, one step at a time, on a laptop: Intel Core i5-1135G7 (
 | `model.overlap` | 60 s |
 | `model.limits` (map, then border) | 23 min + 52 min |
 | `compare.corner` | 4 s |
-| `compare.queries_adb` | 31 s |
-| `compare.all_cases` | 8.5 min |
+| `compare.queries_adb` | 31 s, plus about 4 min for distributed IQAE* |
+| `compare.all_cases` | 8.5 min, plus about 40 s for distributed IQAE* |
 | `compare.benchmark` | about 1 s |
 | `quantum.rb_iqae.rb_iqae` | 7 min |
 | `quantum.monolithic.circuit_small` | 13 s |
@@ -165,7 +166,9 @@ Measured on 22 Dec 2026, one step at a time, on a laptop: Intel Core i5-1135G7 (
 | tests (`pytest`) | 80 s |
 | Organisers' test | about 10 min |
 
-In total about 2 h 15 min, of which `model.limits` is 75 min.
+In total about 2 h 20 min, of which `model.limits` is 75 min.
+
+*Distributed IQAE was added to `compare.queries_adb` and `compare.all_cases` on 23 Dec 2026. Its times were measured on a different machine (259 s for the whole of `compare.queries_adb` there), so the laptop figures may differ.
 
 ## Tests
 

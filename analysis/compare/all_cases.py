@@ -23,7 +23,7 @@ from pathlib import Path
 import numpy as np
 from scipy.stats import poisson, qmc
 
-from analysis.compare.common import BRIEF, budget_for, estimates_by_budget, kept
+from analysis.compare.common import BRIEF, budget_for, distributed_curve, estimates_by_budget, kept
 from analysis.model import limits, model_a
 from analysis.model.model_a import (
     SUBLIMIT_USD,
@@ -382,8 +382,29 @@ def organisers_samplers(
     return base, sobol_curve(draw, years + (0 if rain is None else n + 1), values, truth, powers=range(4, 16))
 
 
-def five_countries(path: Path, reps: int, rain: Rain | None, T: float = 0.5) -> list[dict]:
-    """Central Asia from model_a_pairs.npz. Every case can be listed, so no RB-MC."""
+def distributed_inputs(
+    m: np.ndarray, q: np.ndarray, stream: np.ndarray, years: float, rain: Rain | None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The model_a portfolio as distributed IQAE's input (quantum.distributed.distributed_iqae):
+    shock states z = (shared-source counts, shared rain J), pz[z], cond[i, z, x] for country
+    outcomes x = 2 * quarters + rain, losses[i, x] in USD."""
+    counts, w = model_a.count_cases(m, years)
+    g = model_a.conditional_pmf(counts, m, q, stream, years).transpose(1, 0, 2)  # [country, case, quarters]
+    states = rain_states(rain, len(stream))
+    cond = np.zeros(g.shape[:2] + (len(states), Q + 1, 2))
+    for J, (_, pr) in enumerate(states):
+        cond[:, :, J, :, 1] = g * pr[:, None, None]
+        cond[:, :, J, :, 0] = g * (1 - pr)[:, None, None]
+    x = np.arange(2 * (Q + 1))
+    losses = np.tile(UNIT * (x // 2) + (0.0 if rain is None else rain[2]) * (x % 2), (len(stream), 1))
+    pz = np.outer(w, [pj for pj, _ in states]).ravel()
+    return pz, cond.reshape(len(stream), len(pz), 2 * (Q + 1)), losses
+
+
+def five_countries(path: Path, reps: int, rain: Rain | None, T: float = 0.5, dist_reps: int = 8) -> list[dict]:
+    """Central Asia from model_a_pairs.npz. Every case can be listed, so no RB-MC. Distributed
+    IQAE runs at oracle level (each local circuit's exact statistics): 420 shock states x 5
+    countries are too many circuits to simulate."""
     f = np.load(path, allow_pickle=False)
     m, q, stream, years = f["shared_rate"], f["shared_q"], f["stream_rate"], float(f["years"])
     n, t, lim = len(stream), T * len(stream) * Q, 0.0 if rain is None else rain[2]
@@ -414,6 +435,15 @@ def five_countries(path: Path, reps: int, rain: Rain | None, T: float = 0.5) -> 
     print(f"check: five countries: largest gap from model_a.exact {gap:.1e} -> {'pass' if gap < 1e-9 else 'FAIL'}")
     rows = [analyse(nm, tg, W, (P @ g)[:, i], np.zeros(len(W), bool), {k: float(v[i]) for k, v in base.items()},
                     [bx, by[:, i]], None, 0, reps, 100 * i) for i, (nm, tg) in enumerate(targets.items())]
+    from quantum.distributed.distributed_iqae import distributed_iqae
+
+    pz, cond, losses = distributed_inputs(m, q, stream, years, rain)
+    dist = distributed_curve(lambda eps, sd: distributed_iqae(pz, cond, losses, UNIT * t, epsilon=eps, seed=sd, device="oracle"),
+                             truth, dist_reps, 7000, "5 countries")
+    for row, curve in zip(rows, dist):
+        row["distributed"] = curve
+        for rel, qs in row["queries"].items():
+            qs["IQAE distributed"] = budget_for(*curve, float(rel))
     show("Central Asia, 5 countries" + ("" if rain is None else ", earthquake + rain"), rows)
     return rows
 

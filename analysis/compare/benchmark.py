@@ -1,7 +1,8 @@
 """The full benchmark: every method on every portfolio, target and accuracy, in one table.
 
 Reads the comparison rows of queries_adb (ADB scenarios) and all_cases (five, forty, robust)
-and writes benchmark.csv / benchmark.json: per row the queries of all eight methods, the best
+and writes benchmark.csv / benchmark.json: per row the queries of all nine methods (distributed
+IQAE on ADB and the five countries only), the best
 classical and best quantum method, and the quantum gain over the brief's samplers and over
 RB-MC. "exact" = every case is listed exactly, no sampling needed. Query = one path or one
 call of A or A-dagger; IQAE statistics are noiseless.
@@ -19,7 +20,7 @@ import numpy as np
 from analysis.compare.all_cases import RELS
 from analysis.compare.common import BRIEF, budget_for
 
-QUANTUM = ("IQAE one", "IQAE split", "RB+IQAE")
+QUANTUM = ("IQAE one", "IQAE split", "RB+IQAE", "IQAE distributed")  # distributed: 2 and 5 countries only
 METHODS = (*BRIEF, "RB-MC", *QUANTUM)
 
 
@@ -53,6 +54,7 @@ def robust_rows(rows: list[dict]) -> list[dict]:
             row["IQAE one"] = None
             row["IQAE split"] = _num(budget_for(*map(np.array, r["split"]), rel))
             row["RB+IQAE"] = _num(budget_for(*map(np.array, r["rb_iqae"]), rel)) if "rb_iqae" in r else None
+            row["IQAE distributed"] = None
             out.append(finish(row, exact_rb=False))
     return out
 

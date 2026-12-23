@@ -10,6 +10,7 @@ from quantum.stratified.iqae import SHOTS, ideal, one_case
 
 BRIEF = ("Monte Carlo", "Sobol", "stratified", "importance")  # the brief's four samplers
 KEEP = 1e-4  # a shock count S is kept if P(S) a_S >= KEEP x P(event)
+DIST_EPS = (0.04, 0.02, 0.01, 0.005, 0.0025)  # local accuracies of the distributed IQAE curve, loosest first
 
 
 def kept(weights: np.ndarray, amps: np.ndarray, listed: np.ndarray) -> np.ndarray:
@@ -67,3 +68,21 @@ def estimates_by_budget(
             return out
         r.step(rng)
         used += cost
+
+
+def distributed_curve(run, exact: np.ndarray, reps: int, seed: int, label: str) -> list[list[np.ndarray]]:
+    """Distributed IQAE (quantum.distributed): per target [mean queries, relative RMSE] over
+    `reps` runs at each local accuracy of DIST_EPS. run(eps, seed) -> DistributedIQAEResult;
+    exact = the five targets in quantum.portfolio.TARGETS order. Queries are the ones spent on
+    that target (QPUWork.target_queries)."""
+    from quantum.portfolio import TARGETS
+
+    queries, rmse = [], []
+    for eps in DIST_EPS:
+        runs = [run(eps, seed + i) for i in range(reps)]
+        est = np.array([[r.targets[k].value for k in TARGETS] for r in runs])
+        queries.append(np.mean([np.sum([w.target_queries for w in r.qpus], axis=0) for r in runs], axis=0))
+        rmse.append(np.sqrt(np.mean((est / exact - 1) ** 2, axis=0)))
+        print(f"  distributed IQAE ({label}), local accuracy {eps}: {reps} runs done", flush=True)
+    queries, rmse = np.array(queries), np.array(rmse)
+    return [[queries[:, t], rmse[:, t]] for t in range(len(TARGETS))]

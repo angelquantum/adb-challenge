@@ -129,7 +129,7 @@ def regime_keys(border: dict, cases: dict) -> dict:
         rb_gain.append(row_gain)
 
     def quantum(q: dict) -> float:
-        return min(v for v in (q["IQAE one"], q["IQAE split"], q.get("RB+IQAE")) if v is not None)
+        return min(v for v in (q["IQAE one"], q["IQAE split"], q.get("RB+IQAE"), q.get("IQAE distributed")) if v is not None)
 
     def gain(r: dict) -> float:
         q = r["queries"]["0.01"]
@@ -209,7 +209,7 @@ def fixed_budget_table(cases: dict, budgets=(8192, 100_000)) -> list[dict]:
                 x, y = r["sobol"]
                 e["Sobol"] = curve_at([x, y], N) if y[-1] < 0.8 else None
                 e["RB-MC"] = 0.0 if r["sd"] is None else (float(r["sd"] / np.sqrt(N - r["pilot"])) if N > r["pilot"] else None)
-                for k, m in (("one", "IQAE one"), ("split", "IQAE split"), ("rb_iqae", "RB+IQAE")):
+                for k, m in (("one", "IQAE one"), ("split", "IQAE split"), ("rb_iqae", "RB+IQAE"), ("distributed", "IQAE distributed")):
                     e[m] = curve_at(r[k], N) if k in r else None
                 rows.append(dict(portfolio=name, target=r["target"], kind=r["kind"], value=r["value"], budget=N, error=e))
     return rows
